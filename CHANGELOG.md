@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.3.1 (2026-12-24)
+
+Transcodarr can now recover when the default speech detector misses vocals in music-heavy audio. If a title was previously skipped for missing subtitles, retry it after upgrading.
+
+### Fixed
+- When the first sync attempt fails, Transcodarr retries the original subtitles with less aggressive speech detection. The fallback must match the configured timing tolerance in at least three of five sections.
+- Transcodarr checks ffsubsync’s success flag, offset and playback rate, then verifies any correction before using it. Rejected attempts stay in temporary storage, and old `.synced.srt` and `.ffsubsync_probe.srt` files no longer crowd out original subtitles.
+- The subtitle picker now respects the maximum offset set in the UI. Jobs with optional subtitles can continue when no track passes validation.
+
+### Performance
+- Each job reuses audio analysis across subtitle candidates and skips duplicate files.
+
+### Tests
+- Added subtitle timing regression tests, updated batch sorting tests for pagination, and isolated API tests from the running watchdog and local stop flag.
+
 ## v1.3.0 (2026-07-17)
 
 Hardware-accelerated transcoding.

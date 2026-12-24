@@ -248,40 +248,43 @@ class TestApplyFiltersSorting:
     ]
 
     def test_no_sort_preserves_order(self):
-        result = apply_filters(list(self.ITEMS))
+        result, _ = apply_filters(list(self.ITEMS))
         assert [r["title"] for r in result] == ["Zebra Movie", "Alpha Movie", "Middle Movie"]
 
     def test_sort_mtime_asc(self):
-        result = apply_filters(list(self.ITEMS), sort="mtime", sort_order="asc")
+        result, _ = apply_filters(list(self.ITEMS), sort="mtime", sort_order="asc")
         assert [r["mtime"] for r in result] == [1000, 2000, 3000]
 
     def test_sort_mtime_desc(self):
-        result = apply_filters(list(self.ITEMS), sort="mtime", sort_order="desc")
+        result, _ = apply_filters(list(self.ITEMS), sort="mtime", sort_order="desc")
         assert [r["mtime"] for r in result] == [3000, 2000, 1000]
 
     def test_sort_title_asc(self):
-        result = apply_filters(list(self.ITEMS), sort="title", sort_order="asc")
+        result, _ = apply_filters(list(self.ITEMS), sort="title", sort_order="asc")
         assert [r["title"] for r in result] == ["Alpha Movie", "Middle Movie", "Zebra Movie"]
 
     def test_sort_title_desc(self):
-        result = apply_filters(list(self.ITEMS), sort="title", sort_order="desc")
+        result, _ = apply_filters(list(self.ITEMS), sort="title", sort_order="desc")
         assert [r["title"] for r in result] == ["Zebra Movie", "Middle Movie", "Alpha Movie"]
 
     def test_sort_size_gb_asc(self):
-        result = apply_filters(list(self.ITEMS), sort="size_gb", sort_order="asc")
+        result, _ = apply_filters(list(self.ITEMS), sort="size_gb", sort_order="asc")
         assert [r["size_gb"] for r in result] == [1.0, 3.0, 5.0]
 
     def test_sort_year_desc(self):
-        result = apply_filters(list(self.ITEMS), sort="year", sort_order="desc")
+        result, _ = apply_filters(list(self.ITEMS), sort="year", sort_order="desc")
         assert [r["year"] for r in result] == [2022, 2020, 2018]
 
     def test_sort_with_limit(self):
-        result = apply_filters(list(self.ITEMS), sort="mtime", sort_order="asc", limit=2)
+        result, total = apply_filters(list(self.ITEMS), sort="mtime", sort_order="asc", limit=2)
+        assert total == len(self.ITEMS)
         assert len(result) == 2
         assert [r["mtime"] for r in result] == [1000, 2000]
 
     def test_sort_with_query_and_limit(self):
-        result = apply_filters(list(self.ITEMS), q="movie", sort="year", sort_order="asc", limit=2)
+        items = [*self.ITEMS, {"title": "Unrelated", "year": 1999}]
+        result, total = apply_filters(items, q="movie", sort="year", sort_order="asc", limit=2)
+        assert total == 3
         assert len(result) == 2
         assert [r["year"] for r in result] == [2018, 2020]
 
@@ -290,16 +293,16 @@ class TestApplyFiltersSorting:
             {"title": "No Year", "mtime": 1000, "year": None},
             {"title": "Has Year", "mtime": 2000, "year": 2020},
         ]
-        result = apply_filters(items, sort="year", sort_order="asc")
+        result, _ = apply_filters(items, sort="year", sort_order="asc")
         assert result[0]["title"] == "Has Year"
         assert result[1]["title"] == "No Year"
 
     def test_sort_invalid_field_ignored(self):
-        result = apply_filters(list(self.ITEMS), sort="invalid_field", sort_order="asc")
+        result, _ = apply_filters(list(self.ITEMS), sort="invalid_field", sort_order="asc")
         assert [r["title"] for r in result] == ["Zebra Movie", "Alpha Movie", "Middle Movie"]
 
     def test_sort_empty_string_ignored(self):
-        result = apply_filters(list(self.ITEMS), sort="", sort_order="asc")
+        result, _ = apply_filters(list(self.ITEMS), sort="", sort_order="asc")
         assert [r["title"] for r in result] == ["Zebra Movie", "Alpha Movie", "Middle Movie"]
 
 

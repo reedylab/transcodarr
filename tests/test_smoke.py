@@ -51,6 +51,7 @@ def test_api_stop(client):
     resp = client.post("/api/stop")
     assert resp.status_code == 200
     assert resp.json()["status"] == "stopping"
+    client.app.state.set_stop_flag_fn.assert_called_once_with(True)
 
 
 # ── Workers ──────────────────────────────────────────────────────────────────

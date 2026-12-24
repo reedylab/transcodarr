@@ -65,8 +65,12 @@ def client(tmp_path):
     # Write an empty log file so tail endpoints work
     open(log_file, "w").close()
 
+    def test_setting(key, default=None):
+        # Lifespan runs before we can set the temporary lock path below.
+        return 0 if key == "AUTO_WORKERS" else None
+
     with (
-        patch("transcodarr_core.config.get_setting", return_value=None),
+        patch("transcodarr_core.config.get_setting", side_effect=test_setting),
         patch("transcodarr_core.logging_setup.setup_logging"),
         patch("transcodarr_core.logging_setup.archive_and_clear_once"),
         patch("transcodarr_core.worker_pool.WorkerPoolManager") as MockPool,
@@ -79,8 +83,8 @@ def client(tmp_path):
 
         from web.app import app as application
 
-        # Enter TestClient as context manager to trigger lifespan
-        with TestClient(application) as c:
+        # The real stop handler writes to the .env file in the working directory.
+        with patch("web.app.set_stop_flag"), TestClient(application) as c:
             # Override state after lifespan has set it
             application.state.log_path = log_file
             application.state.run_lock_path = lock_file

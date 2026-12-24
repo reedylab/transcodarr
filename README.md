@@ -282,7 +282,7 @@ For each file detected by the watchdog:
 
 1. **Check compatibility** — skip if already in target format
 2. **Find subtitles** — check local `.srt` files, extract embedded subs, fetch from providers
-3. **Sync subtitles** — run ffsubsync against audio track, pick best-aligned candidate
+3. **Sync subtitles** — check ffsubsync's success flag, timing offset and playback rate. Recheck any proposed correction before using it. If the standard WebRTC detector fails, retry the original with less aggressive detection (mode 1). This fallback also needs a clear match within the configured offset in at least three of five sections of the video. The audio analysis is reused across candidates for this job. Rejected attempts stay in temporary storage, and old `.synced.srt` and `.ffsubsync_probe.srt` files are skipped during discovery.
 4. **Transcode** — FFmpeg encode with progress streaming to a `.tmp.mp4` in temp folder
 5. **Verify output** — check duration, streams, file size against source
 6. **Promote** — copy to staging file on output filesystem, atomic rename into place

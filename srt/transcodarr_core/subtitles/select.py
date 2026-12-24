@@ -1,11 +1,11 @@
 # srt/transcodarr_core/subtitles/select.py
 from __future__ import annotations
-import os, re, subprocess, logging
+import hashlib, logging, os, re, subprocess, tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .fetch import fetch_extra_subs
-from .sync import try_autosync_until_ok
+from .sync import SyncSession, save_correction
 from ..ffmpeg.probe import get_duration_seconds
 from ..meta import load_unified_meta
 from ..subtitles.sanitize import sanitize_for_movtext
@@ -159,8 +159,14 @@ def _ffmpeg_dry_mux_ok(video_path, srt_path):
         "-t","5","-f","mp4","-movflags","frag_keyframe+empty_moov",
         "/dev/null"
     ]
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    return p.returncode == 0
+    try:
+        return subprocess.run(cmd, capture_output=True).returncode == 0
+    finally:
+        Path(safe).unlink(missing_ok=True)
+
+def _generated_srt(path: Path) -> bool:
+    return path.name.lower().endswith((".synced.srt", ".ffsubsync_probe.srt"))
+
 
 def _score_srt_name(srt: Path, video_stem: str) -> float:
     n = srt.name.lower()
@@ -168,9 +174,9 @@ def _score_srt_name(srt: Path, video_stem: str) -> float:
     if kb < MIN_SRT_SIZE_KB:
         return -999  # hard-reject tiny stubs
 
-    # prefer already-synced artifacts
-    if n.endswith(".synced.srt") or ".synced." in n:
-        return 1e6
+    # Legacy retries left rejected outputs next to their inputs.
+    if _generated_srt(srt):
+        return -999
 
     score = 0.0
     if re.search(r"\b(eng|english|en)\b", n): score += 3
@@ -206,8 +212,7 @@ def find_subtitle_file(file_path: str) -> Optional[str]:
 
     scored = sorted(
         ((p, _score_srt_name(p, v.stem)) for p in cands),
-        key=lambda t: t[1],
-        reverse=True,
+        key=lambda t: (-t[1], t[0].name.casefold()),
     )
     scored = [t for t in scored if t[1] > -500]
     if not scored:
@@ -245,8 +250,7 @@ def list_local_subtitle_candidates(
 
     scored = sorted(
         ((p, _score_srt_name(p, v.stem)) for p in cands),
-        key=lambda t: t[1],
-        reverse=True,
+        key=lambda t: (-t[1], t[0].name.casefold()),
     )
     scored = [t for t in scored if t[1] > -500]
     if not scored:
@@ -280,71 +284,57 @@ def pick_working_sub(
     max_retries: int,
     min_improvement: float,
     meta_override: dict | None = None,
+    output_dir: str | None = None,
 ) -> Optional[str]:
-    """
-    Try: [extracted(if any)] + all local .srt candidates (best-first).
-    Only if locals all fail, fetch Subliminal and try those.
-    For each candidate: bounded autosync -> sanity check (inside this function).
-    """
-    # Build local list (best-first)
-    local_list = list_local_subtitle_candidates(video_path, limit=10, quick_verify_top_k=5)
+    """Try originals before fetching, sharing audio analysis across candidates."""
+    def candidates():
+        if initial_srt and os.path.isfile(initial_srt):
+            yield initial_srt
+        yield from list_local_subtitle_candidates(video_path, limit=10, quick_verify_top_k=5)
 
-    # Ensure extracted/explicit `initial_srt` (if present) is tried first
-    if initial_srt and os.path.exists(initial_srt):
-        if initial_srt in local_list:
-            local_list = [initial_srt] + [p for p in local_list if p != initial_srt]
-        else:
-            local_list.insert(0, initial_srt)
+        logging.info("[SUBPICK] Local candidates exhausted — trying Subliminal providers...")
+        try:
+            extras = fetch_extra_subs(video_path, lang="en", max_downloads=5,
+                                      meta_override=meta_override) or []
+        except Exception as exc:
+            logging.warning("[SUBPICK] Subliminal fetch failed: %s", exc)
+            return
+        is_tv = _is_tv_episode(video_path)
+        for extra in extras:
+            if not is_tv or _same_episode(video_path, extra):
+                yield extra
 
-    def _try_one(cand_path: str) -> Optional[str]:
-        logging.info(f"[SUBPICK] Testing candidate: {os.path.basename(cand_path)}")
-        ok_align, abs_off, chosen = try_autosync_until_ok(
-            video_path,
-            cand_path,
-            max_offset=max_offset,
-            max_retries=max_retries,
-            min_improvement=min_improvement,
-        )
-        if not ok_align:
-            logging.warning(
-                f"[SUBPICK] Alignment failed for {os.path.basename(cand_path)} (|offset|={abs_off:.3f}s)"
-            )
-            return None
+    duration = get_duration_seconds(video_path)
+    seen = set()
+    with tempfile.TemporaryDirectory(prefix="transcodarr-sync-") as tmp:
+        session = SyncSession(video_path, Path(tmp))
+        for candidate in candidates():
+            source = Path(candidate)
+            if _generated_srt(source):
+                continue
+            try:
+                # A provider may overwrite the same path with a different version.
+                digest = hashlib.sha256(source.read_bytes()).digest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                logging.info("[SUBPICK] Testing candidate: %s", source.name)
+                fit = session.align(source, max_offset=max_offset, max_retries=max_retries,
+                                    min_improvement=min_improvement)
+                if fit is None:
+                    logging.warning("[SUBPICK] Alignment failed for %s", source.name)
+                    continue
 
-        total_duration = get_duration_seconds(video_path)
-        ok_sane, meta = srt_basic_sanity(chosen, total_duration or get_duration_seconds(video_path))
-        if not ok_sane:
-            logging.warning(f"[SUBSANITY] Rejected {os.path.basename(chosen)} ({meta.get('reason')}): {meta}")
-            return None
-
-        logging.info(f"[SUBPICK] Accepted candidate: {os.path.basename(chosen)} (|offset|={abs_off:.3f}s)")
-        return chosen
-
-    # 1) Try all local (including extracted-first) before Subliminal
-    for cand in local_list:
-        res = _try_one(cand)
-        if res:
-            return res
-
-    # 2) Local failed → try Subliminal
-    logging.info("[SUBPICK] Local candidates exhausted — trying Subliminal providers...")
-    try:
-        extra_paths = fetch_extra_subs(video_path, lang="en", max_downloads=5, meta_override=meta_override) or []
-    except Exception as e:
-        logging.warning(f"[SUBPICK] Subliminal fetch failed: {e}")
-        extra_paths = []
-
-    # TV: restrict fetched subs to same episode
-    if _is_tv_episode(video_path):
-        extra_paths = [p for p in extra_paths if _same_episode(video_path, p)]
-        if not extra_paths:
-            logging.info("[SUBPICK] No fetched subs matched the episode key.")
-            return None
-
-    for cand in extra_paths:
-        res = _try_one(cand)
-        if res:
-            return res
+                chosen, error = fit
+                ok, meta = srt_basic_sanity(chosen, duration)
+                if not ok:
+                    logging.warning("[SUBSANITY] Rejected %s: %s", source.name, meta)
+                    continue
+                result = save_correction(chosen, source, output_dir)
+                logging.info("[SUBPICK] Accepted %s (residual %.3fs)", source.name, error)
+                return result
+            except Exception:
+                logging.exception("[SUBPICK] Could not validate %s", source.name)
 
     logging.warning("[SUBPICK] All candidates (local + fetched) failed alignment and/or sanity.")
     return None

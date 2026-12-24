@@ -1,145 +1,178 @@
-# srt/transcodarr_core/subtitles/sync.py
+"""Per-title audio references and confidence-aware subtitle alignment."""
 from __future__ import annotations
-import os, re, shlex, subprocess, logging
-import contextlib
+
+import logging
+import math
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import srt
+import webrtcvad
+
+# ffsubsync represents one second as 100 speech decisions. Keep its original
+# 48 kHz downmix and aggressive WebRTC detector for the first pass.
+_HZ = 100
+_SAMPLE_RATE = 48000
+_FRAME_BYTES = 2 * _SAMPLE_RATE // _HZ
+
+
+def _speech_track(video: str, mode: int) -> np.ndarray:
+    """Stream mono PCM. Only the 10 ms decisions are kept in memory."""
+    detector = webrtcvad.Vad(mode)
+    frames = bytearray()
+    cmd = [
+        "ffmpeg", "-nostdin", "-v", "error", "-i", video, "-map", "0:a:0",
+        "-af", "aresample=async=1", "-ac", "1", "-ar", str(_SAMPLE_RATE),
+        "-f", "s16le", "-",
+    ]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        while chunk := proc.stdout.read(_FRAME_BYTES * 1000):
+            for i in range(0, len(chunk) - _FRAME_BYTES + 1, _FRAME_BYTES):
+                frames.append(detector.is_speech(chunk[i:i + _FRAME_BYTES], _SAMPLE_RATE))
+        if proc.wait() != 0 or not frames:
+            raise ValueError("Could not decode the first audio stream")
+    return np.frombuffer(frames, dtype=np.uint8)
+
+
+def _consistent_timing(speech: np.ndarray, path: Path, max_offset: float) -> bool:
+    """Check for local peaks near zero. Dense music can score well by chance."""
+    cues = np.zeros(len(speech), dtype=np.uint8)
+    for cue in srt.parse(path.read_text(encoding="utf-8-sig", errors="replace")):
+        start = max(0, round(cue.start.total_seconds() * _HZ))
+        end = max(0, round(cue.end.total_seconds() * _HZ))
+        cues[start:end] = 1
+
+    matches = 0
+    for audio, sub in zip(np.array_split(speech, 5), np.array_split(cues, 5)):
+        # Mean centering prevents a nearly constant stream from dominating.
+        x = audio - audio.mean()
+        y = sub - sub.mean()
+        norm = len(x) * x.std() * y.std()
+        radius = min(10 * _HZ, len(x) // 4)
+        if not norm or not radius:
+            continue
+        n = 1 << (2 * len(x) - 1).bit_length()
+        cross = np.fft.rfft(x, n) * np.fft.rfft(y, n).conj()
+        corr = np.fft.irfft(cross, n)
+        window = np.concatenate((corr[-radius:], corr[:radius + 1])) / norm
+        peak = int(window.argmax())
+        lag = abs(peak - radius) / _HZ
+        # Require a distinct peak over the surrounding +/-10 s baseline.
+        if lag < max_offset and window[peak] - np.median(window) >= 0.04:
+            matches += 1
+    logging.info("[SUBCHECK] Fallback timing matches in %d/5 sections", matches)
+    return matches >= 3
+
+
+def _align(reference: Path, source: Path, output: Path) -> tuple[float, float] | None:
+    """A zero CLI exit status can still mean that ffsubsync rejected the fit."""
+    from ffsubsync import ffsubsync
+
+    args = ffsubsync.make_parser().parse_args([str(reference), "-i", str(source), "-o", str(output)])
+    result = ffsubsync.run(args)
+    offset = result.get("offset_seconds")
+    scale = result.get("framerate_scale_factor")
+    logging.info("[SUBCHECK] %s offset=%s scale=%s success=%s",
+                 reference.stem, offset, scale, result.get("sync_was_successful"))
+    if (result.get("retval") != 0 or not result.get("sync_was_successful")
+            or offset is None or scale is None or not math.isfinite(offset)
+            or not math.isfinite(scale) or scale <= 0
+            or not output.is_file() or not output.stat().st_size):
+        return None
+    return offset, scale
+
+
+class SyncSession:
+    """Reuse private speech tracks for all local and fetched candidates in one job."""
+
+    def __init__(self, video_path: str, directory: Path):
+        self.video = video_path
+        self.directory = directory
+        self.tracks: dict[int, Path | None] = {}
+
+    def reference(self, mode: int) -> Path | None:
+        if mode not in self.tracks:
+            self.tracks[mode] = None
+            track = _speech_track(self.video, mode)
+            logging.info("[SUBCHECK] WebRTC mode %d detected speech in %.1f%% of audio",
+                         mode, track.mean() * 100)
+            if track.any() and not track.all():
+                path = self.directory / f"mode-{mode}.npz"
+                np.savez_compressed(path, speech=track)
+                self.tracks[mode] = path
+        return self.tracks[mode]
+
+    def align(self, source: Path, *, max_offset: float, max_retries: int,
+              min_improvement: float) -> tuple[Path, float] | None:
+        for mode in (3, 1):
+            reference = self.reference(mode)
+            if reference is None:
+                continue
+            # Always restart from the original if the first detector failed.
+            current = source
+            previous_error = math.inf
+            for attempt in range(max_retries + 1):
+                output = self.directory / f"trial-{mode}-{attempt}.srt"
+                output.unlink(missing_ok=True)
+                fit = _align(reference, current, output)
+                if fit is None:
+                    break
+                offset, scale = fit
+                error = abs(offset)
+                # A small intercept alone cannot rule out progressive drift.
+                if error < max_offset and math.isclose(scale, 1.0):
+                    if mode == 1:
+                        with np.load(reference) as data:
+                            if not _consistent_timing(data["speech"], current, max_offset):
+                                break
+                    return current, error
+                if previous_error - error < min_improvement:
+                    break
+                previous_error, current = error, output
+        return None
+
+
+def save_correction(chosen: Path, source: Path, output_dir: str | None) -> str:
+    """Keep only the validated result, without overwriting a sidecar."""
+    if chosen == source:
+        return str(source)
+    with tempfile.NamedTemporaryFile(dir=output_dir or source.parent, prefix=source.stem + ".",
+                                     suffix=".synced.srt", delete=False) as dest:
+        try:
+            with chosen.open("rb") as src:
+                shutil.copyfileobj(src, dest)
+        except Exception:
+            Path(dest.name).unlink(missing_ok=True)
+            raise
+    return dest.name
+
+
+# Standalone helpers remain available to callers outside the movie picker.
+def ffsubsync_offset_seconds(video_path, srt_path):
+    with tempfile.TemporaryDirectory() as tmp:
+        session = SyncSession(video_path, Path(tmp))
+        reference = session.reference(3)
+        fit = _align(reference, Path(srt_path), Path(tmp) / "probe.srt") if reference else None
+        return fit[0] if fit else None
+
+
+def try_autosync_until_ok(video_path: str, srt_path: str, *, max_offset: float,
+                          max_retries: int, min_improvement: float) -> tuple[bool, float, str]:
+    if srt_path and Path(srt_path).is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            session = SyncSession(video_path, Path(tmp))
+            fit = session.align(Path(srt_path), max_offset=max_offset, max_retries=max_retries,
+                                min_improvement=min_improvement)
+            if fit:
+                chosen, error = fit
+                return True, error, save_correction(chosen, Path(srt_path), None)
+    return False, math.inf, srt_path
+
 
 def try_autosync_sub(video_path, srt_path):
-    """
-    Creates a synced SRT using ffsubsync 0.4.x.
-    Returns path to synced SRT if created, else None.
-    """
-    synced_path = os.path.splitext(srt_path)[0] + ".synced.srt"
-    # remove any stale file
-    try:
-        if os.path.exists(synced_path):
-            os.remove(synced_path)
-    except Exception:
-        pass
-
-    cmd = [
-        "ffsubsync",
-        video_path,
-        "-i", srt_path,
-        "-o", synced_path,
-        "--reference-stream", "a:0",
-    ]
-    logging.info("[SUBFIX] Running autosync: %s", " ".join(shlex.quote(x) for x in cmd))
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        logging.info("[SUBFIX] rc=%s", res.returncode)
-        if res.stdout.strip():
-            logging.info("[SUBFIX] STDOUT:\n%s", res.stdout.strip()[:4000])
-        if res.stderr.strip():
-            logging.info("[SUBFIX] STDERR:\n%s", res.stderr.strip()[:4000])
-
-        if res.returncode == 0 and os.path.exists(synced_path) and os.path.getsize(synced_path) > 0:
-            logging.info("[SUBFIX] Produced: %s", os.path.basename(synced_path))
-            return synced_path
-
-        logging.warning("[SUBFIX] No synced file produced; leaving original")
-        # cleanup empty file if any
-        try:
-            if os.path.exists(synced_path) and os.path.getsize(synced_path) == 0:
-                os.remove(synced_path)
-        except Exception:
-            pass
-        return None
-
-    except FileNotFoundError:
-        logging.error("[SUBFIX] ffsubsync not found on PATH")
-        return None
-    except Exception as e:
-        logging.error(f"[SUBFIX] Unexpected error: {e}", exc_info=True)
-        return None
-
-
-
-
-def ffsubsync_offset_seconds(video_path, srt_path):
-    """
-    Returns float offset_seconds as reported by ffsubsync (0.4.x),
-    or None on failure. Creates a temp out then deletes it.
-    """
-    tmp_out = os.path.splitext(srt_path)[0] + ".ffsubsync_probe.srt"
-    try:
-        if os.path.exists(tmp_out):
-            os.remove(tmp_out)
-    except Exception:
-        pass
-
-    cmd = [
-        "ffsubsync",
-        video_path,
-        "-i", srt_path,
-        "-o", tmp_out,
-        "--reference-stream", "a:0",  # pin main audio
-    ]
-
-    logging.info("[FFSUBSYNC-PROBE] %s", " ".join(shlex.quote(x) for x in cmd))
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    out = (p.stdout or "") + "\n" + (p.stderr or "")
-    m = re.search(r"offset seconds:\s*([-+]?\d+(?:\.\d+)?)", out)
-    try:
-        if os.path.exists(tmp_out):
-            os.remove(tmp_out)
-    except Exception:
-        pass
-    if p.returncode != 0:
-        logging.warning("[FFSUBSYNC-PROBE] rc=%s; could not compute offset", p.returncode)
-        return None
-    if m:
-        try:
-            val = float(m.group(1))
-            logging.info("[FFSUBSYNC-PROBE] offset_seconds=%.3f", val)
-            return val
-        except Exception:
-            return None
-    return None
-
-def try_autosync_until_ok(video_path: str, srt_path: str, *,
-                           max_offset: float, max_retries: int,
-                           min_improvement: float) -> tuple[bool, float, str]:
-    if not srt_path or not os.path.exists(srt_path):
-        return (False, float("inf"), srt_path)
-
-    off = ffsubsync_offset_seconds(video_path, srt_path)
-    if off is None:
-        logging.warning("[SUBCHECK] Could not compute offset for candidate.")
-        return (False, float("inf"), srt_path)
-
-    best_abs = abs(off)
-    best_file = srt_path
-    logging.info(f"[SUBCHECK] Initial offset={off:.3f}s (thr={max_offset:.3f}s)")
-
-    attempt = 0
-    while best_abs >= max_offset and attempt < max_retries:
-        attempt += 1
-        logging.warning(f"[SUBCHECK] Misaligned ({best_abs:.3f}s) — auto-sync attempt {attempt}/{max_retries}")
-        fixed = try_autosync_sub(video_path, best_file)
-        if not fixed:
-            logging.warning("[SUBCHECK] Auto-sync produced no output — stopping retries")
-            break
-
-        new_off = ffsubsync_offset_seconds(video_path, fixed)
-        if new_off is None:
-            logging.warning("[SUBCHECK] Post-sync probe failed — stopping retries")
-            break
-
-        new_abs = abs(new_off)
-        improvement = best_abs - new_abs
-        logging.info(f"[SUBCHECK] Post-sync offset={new_off:.3f}s (improved {improvement:+.3f}s)")
-
-        if improvement < min_improvement:
-            logging.warning(f"[SUBCHECK] Improvement < {min_improvement:.3f}s — stopping retries")
-            if new_abs < best_abs:
-                best_abs, best_file = new_abs, fixed
-            else:
-                with contextlib.suppress(Exception):
-                    if os.path.exists(fixed) and os.path.getsize(fixed) == 0:
-                        os.remove(fixed)
-            break
-
-        best_abs, best_file = new_abs, fixed
-
-    ok = best_abs < max_offset
-    return (ok, best_abs, best_file)
+    ok, _, result = try_autosync_until_ok(video_path, srt_path, max_offset=0.5,
+                                          max_retries=1, min_improvement=0.5)
+    return result if ok else None

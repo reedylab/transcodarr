@@ -600,11 +600,8 @@ def transcode_file(file_path: str, settings: Settings):
             with contextlib.suppress(Exception):
                 os.remove(sentinel_path)
 
-        # ---------- thresholds (unchanged) ----------
-        try:
-            FFSUBSYNC_MAX_OFFSET = float(os.getenv("FFSUBSYNC_MAX_OFFSET", "0.5"))
-        except Exception:
-            FFSUBSYNC_MAX_OFFSET = 0.5
+        # Settings resolves the UI value, then falls back to the environment.
+        FFSUBSYNC_MAX_OFFSET = s.FFSUBSYNC_MAX_OFFSET
         MAX_RETRIES     = int(os.getenv("FFSUBSYNC_MAX_RETRIES", "5"))
         MIN_IMPROVEMENT = float(os.getenv("FFSUBSYNC_MIN_IMPROVEMENT", "0.5"))
 
@@ -663,7 +660,8 @@ def transcode_file(file_path: str, settings: Settings):
 
         chosen_srt = pick_working_sub(
             video_path=working_video,
-            initial_srt=extracted_srt or find_subtitle_file(working_video),
+            initial_srt=extracted_srt,
+            output_dir=temp_dir,
             max_offset=FFSUBSYNC_MAX_OFFSET,
             max_retries=MAX_RETRIES,
             min_improvement=MIN_IMPROVEMENT,
@@ -685,12 +683,13 @@ def transcode_file(file_path: str, settings: Settings):
                 logging.warning("[SUBPICK] No subtitles available — proceeding without subs (REQUIRE_SUBTITLES=false).")
 
         # ---------- NEW: ep-code sanity between src & chosen_srt ----------
-        ep_sub = get_ep_code(chosen_srt)
+        ep_sub = get_ep_code(chosen_srt) if chosen_srt else None
         if ep_src and ep_sub and ep_src != ep_sub:
             logging.warning(f"[SANITY] ep mismatch: video={ep_src} sub={ep_sub} -> aborting transcode for safety")
             return
 
-        logging.info(f"[SUBPICK] Final subtitle used: {os.path.basename(chosen_srt)}")
+        if chosen_srt:
+            logging.info("[SUBPICK] Final subtitle used: %s", os.path.basename(chosen_srt))
 
         # ---------- create progress file and poster BEFORE transcoding ----------
         try:

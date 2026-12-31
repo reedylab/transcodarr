@@ -322,13 +322,13 @@
 
   function actionHtml(item) {
     const button = (action, glyph, title, text = "") =>
-      `<button class="btn btn-${action}" data-action="${action}" title="${title}" aria-label="${title}">${icon(glyph)}${text}</button>`;
+      `<button class="btn btn-${action}" data-action="${action}" title="${title}" aria-label="${title}">${glyph ? icon(glyph) : ""}${text}</button>`;
     if (["queued","processing","re-encoding"].includes(item.status)) {
       return button("stop", "stop", "Stop this job", "Stop job");
     }
     if (item.status === "pending" && item.ignored) return button("ignore", "check", "Remove from ignore list", "Unignore");
     let html = button("transcode", "play", "Transcode with current settings", "Transcode");
-    html += button("enrich", "metadata", "Get metadata");
+    html += button("enrich", null, "Get metadata", "Meta");
     if (item.status === "pending") {
       html += button("subs", "subs", "Search subtitles");
       html += button("delete-subs", "trash", "Delete subtitles");
@@ -355,7 +355,19 @@
     return `S${pad(item.season)}E${range}`;
   }
 
-  function rowHtml(list, item) {
+  function posterHtml(item, tile, priority) {
+    if (!item.poster) return "";
+    let src = item.poster;
+    if (src.startsWith(API + "/media/poster/")) {
+      const url = new URL(src, location.href);
+      url.searchParams.set("thumb", tile ? "tile" : "row");
+      src = url.href;
+    }
+    const loading = priority ? 'fetchpriority="high"' : 'loading="lazy"';
+    return `<img src="${escapeHtml(src)}" ${loading} decoding="async" alt="">`;
+  }
+
+  function rowHtml(list, item, priority) {
     const tile = list.mode === "tile";
     const tv = list.type === "tv";
     const title = escapeHtml((tv ? item.show : item.title) || "Untitled");
@@ -370,8 +382,7 @@
     const date = elapsed || item.mtime_fmt || "";
     const key = `data-row-key="${escapeHtml(item.path)}"`;
     const select = `<input type="checkbox" class="row-select" aria-label="Select ${title} ${escapeHtml(subtitle)}">`;
-    const poster = `<div class="poster">${icon(tv ? "tv" : "movies")}${item.poster ?
-      `<img src="${escapeHtml(item.poster)}" loading="lazy" alt="">` : ""}</div>`;
+    const poster = `<div class="poster">${icon(tv ? "tv" : "movies")}${posterHtml(item, tile, priority)}</div>`;
     const info = `<button class="title-clickable" data-action="details">${title}</button>
       ${tv && item.title ? `<span class="episode-title">${escapeHtml(item.title)}</span>` : ""}
       <span class="title-summary">${escapeHtml(summary.join(" · "))}</span>
@@ -398,12 +409,13 @@
     const existing = new Map(Array.from(container.children, row => [row.dataset.rowKey, row]));
     let cursor = container.firstElementChild;
     const active = document.activeElement;
-    for (const item of list.items) {
+    for (const [index, item] of list.items.entries()) {
+      const priority = !list.root.hidden && index < 5;
       let row = existing.get(item.path);
       existing.delete(item.path);
       if (row && row.mediaItem !== item && JSON.stringify(row.mediaItem) !== JSON.stringify(item)) {
         const focused = row.contains(active);
-        row.insertAdjacentHTML("beforebegin", rowHtml(list,item));
+        row.insertAdjacentHTML("beforebegin", rowHtml(list,item,priority));
         const fresh = row.previousElementSibling;
         if (cursor === row) cursor = fresh;
         row.remove();
@@ -415,7 +427,7 @@
       }
       if (!row) {
         const fragment = document.createElement("template");
-        fragment.innerHTML = rowHtml(list,item);
+        fragment.innerHTML = rowHtml(list,item,priority);
         row = fragment.content.firstElementChild;
       }
       if (row !== cursor) container.insertBefore(row,cursor);
@@ -426,8 +438,8 @@
     const ready = list.items.filter(item => item.status === "ready");
     const gb = ready.reduce((sum,item) => sum + (item.size_gb || 0),0);
     const formatted = gb >= 1000 ? `${(gb/1000).toFixed(2)} TB` : `${gb.toFixed(1)} GB`;
-    list.root.querySelector(".loaded-size").textContent = ready.length ?
-      `${ready.length.toLocaleString()} ready in loaded results · ${formatted}` : "";
+    list.root.querySelector(".loaded-size").innerHTML = ready.length ?
+      `${ready.length.toLocaleString()} ready<span> in loaded results</span> · ${formatted}` : "";
     updateSelection(list);
   }
 
@@ -563,7 +575,6 @@
       clearSelection(list);
       updateSelection(list);
     };
-    root.querySelector(".enrich-all").onclick = handleEnrichAll;
     root.addEventListener("error", e => { if (e.target.matches(".poster img")) e.target.remove(); },true);
     root.addEventListener("click", e => {
       const row = e.target.closest("[data-row-key]");
@@ -690,32 +701,6 @@
       }
     }
   }
-
-  async function handleEnrichAll() {
-    if (!await confirmAction("Enrich both libraries?",
-      "Refresh metadata for every movie and TV output, including files outside the current filters. Existing NFO files will be rewritten.","Enrich all")) return;
-    const buttons = $$(".enrich-all");
-    buttons.forEach(b => b.disabled = true);
-    try {
-      await writeMedia("/media/enrich-all",{force:true});
-      while (true) {
-        await new Promise(resolve => setTimeout(resolve,2000));
-        const response = await fetch(API + "/media/enrich-status",{cache:"no-store"});
-        if (!response.ok) throw Error("Could not read metadata progress.");
-        const status = await response.json();
-        if (!status.running) {
-          showToast({_custom:`Metadata refreshed · ${status.nfo_written} NFOs, ${status.posters_downloaded} posters`});
-          lists.forEach(list => fetchPage(list));
-          break;
-        }
-        buttons.forEach(b => b.textContent = `${status.processed}/${status.total}`);
-      }
-    } catch (e) { showToast({error:e.message}); }
-    finally {
-      buttons.forEach(b => { b.disabled = false; b.innerHTML = icon("metadata") + "Enrich all"; });
-    }
-  }
-
 
   async function handleEnrichClick(item, type, btn) {
     const origText = btn.innerHTML;

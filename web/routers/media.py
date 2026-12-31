@@ -1,12 +1,15 @@
 # web/routers/media.py
 from fastapi import APIRouter, Request, Body, Query
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi import HTTPException
 from urllib.parse import quote
 from threading import Thread
 from pathlib import Path
+from stat import S_ISREG
+from typing import Literal
 import os, re, json, time, logging
 
+from web.posters import poster_thumbnail
 from web.shared_state import (
     VIDEO_EXTS, get_media_cache, load_cache, save_cache,
     scan_pending_movies, scan_pending_tv,
@@ -358,10 +361,10 @@ def api_series_metadata(
 
 
 @router.get("/media/poster/{subpath:path}")
-def api_media_poster(subpath: str, request: Request):
-    """Serve poster.jpg from media folders."""
+def api_media_poster(subpath: str, request: Request, thumb: Literal["row", "tile"] | None = None):
+    """Serve the original for details, or a small cached JPEG for the library."""
     s = request.app.state.settings
-    if ".." in subpath:
+    if ".." in Path(subpath).parts:
         raise HTTPException(status_code=400)
 
     if subpath.startswith("watch/"):
@@ -377,17 +380,29 @@ def api_media_poster(subpath: str, request: Request):
     else:
         base_folder = Path(s.OUTPUT_FOLDER)
 
-    poster_path = base_folder / subpath
-
-    if not poster_path.exists() or not poster_path.is_file():
-        raise HTTPException(status_code=404)
-
     try:
-        poster_path.resolve().relative_to(base_folder.resolve())
+        poster_path = (base_folder / subpath).resolve(strict=True)
+        poster_path.relative_to(base_folder.resolve())
+        info = poster_path.stat()
     except ValueError:
         raise HTTPException(status_code=403)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=404)
+    if not S_ISREG(info.st_mode):
+        raise HTTPException(status_code=404)
 
-    return FileResponse(poster_path, media_type="image/jpeg")
+    if not thumb:
+        return FileResponse(poster_path, media_type="image/jpeg", stat_result=info)
+
+    version = f'"{thumb}-{info.st_mtime_ns:x}-{info.st_size:x}"'
+    headers = {"Cache-Control": "private, max-age=900", "ETag": version}
+    if request.headers.get("if-none-match") == version:
+        return Response(status_code=304, headers=headers)
+    try:
+        content = poster_thumbnail(poster_path, thumb, version)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404)
+    return Response(content, media_type="image/jpeg", headers=headers)
 
 
 @router.post("/media/ignore")

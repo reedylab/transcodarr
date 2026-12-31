@@ -18,7 +18,7 @@ def _get_img(url, to=12):
         return None
     return r.content
 
-def ensure_poster(dest_dir: str, *, kind: str, meta: dict, filename="poster.jpg") -> str | None:
+def ensure_poster(dest_dir: str, *, kind: str, meta: dict, filename="poster.jpg", create_dir: bool = True) -> str | None:
     out = Path(dest_dir) / filename
     if out.exists() and out.stat().st_size > 10_000:
         logging.info("[POSTER] Exists %s (skip)", out)
@@ -110,9 +110,12 @@ def ensure_poster(dest_dir: str, *, kind: str, meta: dict, filename="poster.jpg"
         logging.warning("[POSTER] Failed to download: %s", url)
         return None
 
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        out.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(Exception):
-        out.write_bytes(data)
+        # A pending file can move or gain a poster while the provider responds.
+        with out.open("wb" if create_dir else "xb") as dest:
+            dest.write(data)
         logging.info("[POSTER] Wrote %s", out)
         return str(out)
     logging.warning("[POSTER] Write failed for %s", out)

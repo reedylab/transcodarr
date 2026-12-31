@@ -4,7 +4,7 @@ from urllib.parse import quote
 from threading import Thread
 from pathlib import Path
 from transcodarr_core import start_watchdog, get_duration_seconds
-from transcodarr_core.posters import ensure_poster
+from web.posters import pending_poster_url
 from transcodarr_core.database import (
     init_database, get_transcode_history, get_all_transcode_history,
     upsert_movie, get_movie, get_all_movies,
@@ -792,24 +792,10 @@ def scan_pending_movies(watch_root: Path, temp_root: Path | None) -> list[dict]:
             title = strip_year_from_title(raw_title)
             year = data.get("year") or year_from_name(raw_title)
 
-            poster_url = None
-            poster_file = folder / "poster.jpg"
-            if not poster_file.exists():
-                try:
-                    poster_meta = {
-                        "imdb_id": data.get("imdb_id"),
-                        "radarr_movie_id": data.get("radarr_movie_id"),
-                    }
-                    ensure_poster(str(folder), kind="movie", meta=poster_meta)
-                except Exception:
-                    pass
-
-            if poster_file.exists():
-                try:
-                    rel_path = poster_file.relative_to(watch_root)
-                    poster_url = f"/api/media/poster/watch/{quote(str(rel_path), safe='/')}"
-                except ValueError:
-                    pass
+            poster_url = pending_poster_url(watch_root, folder, "movie", {
+                "imdb_id": data.get("imdb_id"),
+                "radarr_movie_id": data.get("radarr_movie_id"),
+            })
 
             mtime = int(stat.st_mtime)
             video_path_str = str(video)
@@ -914,25 +900,11 @@ def scan_pending_tv(watch_root: Path, temp_root: Path | None) -> list[dict]:
             episode = episodes[0] if episodes else None
             episodes_list = episodes if len(episodes) > 1 else None
 
-            poster_url = None
             show_folder = folder.parent if "season" in folder.name.lower() else folder
-            poster_file = show_folder / "poster.jpg"
-            if not poster_file.exists():
-                try:
-                    poster_meta = {
-                        "imdb_id": series.get("imdb_id"),
-                        "sonarr_series_id": series.get("sonarr_series_id"),
-                    }
-                    ensure_poster(str(show_folder), kind="tv", meta=poster_meta)
-                except Exception:
-                    pass
-
-            if poster_file.exists():
-                try:
-                    rel_path = poster_file.relative_to(watch_root)
-                    poster_url = f"/api/media/poster/watch/{quote(str(rel_path), safe='/')}"
-                except ValueError:
-                    pass
+            poster_url = pending_poster_url(watch_root, show_folder, "tv", {
+                "imdb_id": series.get("imdb_id"),
+                "sonarr_series_id": series.get("sonarr_series_id"),
+            })
 
             mtime = int(stat.st_mtime)
             episode_titles = episode_data.get("titles") or []

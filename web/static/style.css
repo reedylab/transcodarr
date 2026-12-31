@@ -634,7 +634,8 @@ dialog.chart-modal-overlay{width:min(960px,calc(100% - 20px))}
   .filters-open .table-filters{display:grid}
   .media-toolbar{padding:10px;gap:6px;justify-content:space-between}
   .media-stats{font-size:12px}
-  .loaded-size{display:none}
+  .loaded-size{font-size:12px;text-align:right}
+  .loaded-size span{display:none}
   .view-toggle{min-height:33px;padding:5px 7px}
   .selection{gap:6px;padding:8px 10px}
   .select-label{min-height:28px}
@@ -727,6 +728,9 @@ dialog.chart-modal-overlay{width:min(960px,calc(100% - 20px))}
   .tbl tr{--poster-width:44px;--action-width:92px;gap:6px}
   .tbl .action-btns{gap:3px}
   .tbl .action-btns .btn{min-width:36px;padding-inline:5px}
+  .tbl .action-btns .btn-enrich{padding-inline:3px}
+  .tbl .status-badge{gap:4px;padding-inline:7px}
+  .loaded-size{font-size:11px}
   .search-field .icon{display:none}
   .search-field input[type=search]{padding-left:8px;font-size:14px}
   .media-toolbar .btn,.view-toggle,.bulk-buttons .btn{padding-inline:5px}

@@ -90,7 +90,6 @@
             <button class="view-toggle" data-view="table" aria-pressed="true">{{ icon('table') }}Table</button>
             <button class="view-toggle" data-view="tile" aria-pressed="false">{{ icon('tiles') }}Tiles</button>
           </div>
-          <button id="enrich-all-{{ key }}" class="btn enrich-all" title="Refresh metadata for both libraries">{{ icon('metadata') }}Enrich all</button>
           <span class="loaded-size"></span>
         </div>
         <div class="selection">
@@ -101,7 +100,7 @@
             <button class="btn-link select-matching"></button>
             <button class="btn-link clear-selection">Clear</button>
             <div class="bulk-buttons">
-              <button class="btn bulk-enrich" data-action="enrich">Get metadata</button>
+              <button class="btn bulk-enrich" data-action="enrich" title="Get metadata for selected items">Meta</button>
               <button class="btn btn-primary bulk-transcode" data-action="transcode">Transcode</button>
               <button class="btn bulk-ignore" data-action="ignore">Ignore</button>
               <button class="btn btn-danger bulk-delete" data-action="delete">Delete</button>

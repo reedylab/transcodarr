@@ -26,130 +26,173 @@
         try { fn(JSON.parse(e.data)); } catch (err) { console.error(`[SSE/${name}]`, err); }
       });
     }
-    return es;
+    return {close() { clearTimeout(watchdog); es.close(); }};
   }
 
-  // ----- Keyed table-row diffing (no full innerHTML rebuild) -----
-  // Sigs live in a WeakMap so we don't have to HTML-escape arbitrary content into a DOM attribute.
-  // items: array; opts: { keyFn(item)->str, sigFn(item)->str, buildRowFn(item)->html, wireRowFn(tr,item) }
-  const _rowSigs = new WeakMap();
-  function patchTableRows(tbody, items, opts) {
-    const { keyFn, sigFn, buildRowFn, wireRowFn } = opts;
-    // Drop placeholder/skeleton children (no data-row-key) — works for tr OR div tiles
-    Array.from(tbody.children).forEach(tr => { if (!tr.dataset.rowKey) tr.remove(); });
-    const existing = new Map();
-    tbody.querySelectorAll(":scope > [data-row-key]").forEach(tr => existing.set(tr.dataset.rowKey, tr));
-    let cursor = tbody.firstElementChild;
-    const seen = new Set();
-    for (const item of items) {
-      const key = keyFn(item);
-      seen.add(key);
-      const sig = sigFn(item);
-      let tr = existing.get(key);
-      if (!tr) {
-        const tmp = document.createElement("tbody");
-        tmp.innerHTML = buildRowFn(item);
-        tr = tmp.firstElementChild;
-        tbody.insertBefore(tr, cursor);
-        _rowSigs.set(tr, sig);
-        wireRowFn(tr, item);
-      } else if (_rowSigs.get(tr) !== sig) {
-        const tmp = document.createElement("tbody");
-        tmp.innerHTML = buildRowFn(item);
-        const fresh = tmp.firstElementChild;
-        tr.parentNode.replaceChild(fresh, tr);
-        _rowSigs.set(fresh, sig);
-        wireRowFn(fresh, item);
-        tr = fresh;
-      } else if (tr !== cursor) {
-        tbody.insertBefore(tr, cursor);
-      }
-      cursor = tr.nextElementSibling;
+  const icon = name => `<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
+
+  // Use native dialogs for focus containment, Escape and return to the opener.
+  function showDialog(dialog, onClose) {
+    const dynamic = !dialog.isConnected;
+    if (dynamic) {
+      document.body.append(dialog);
+      dialog.setAttribute("aria-label", dialog.querySelector("h3")?.textContent || "Details");
     }
-    for (const [key, tr] of existing) if (!seen.has(key)) tr.remove();
+    dialog.addEventListener("close", () => {
+      if (dynamic) dialog.remove();
+      onClose?.();
+    }, {once:true});
+    dialog.onclick = e => {
+      if (e.target === dialog) dialog.close();
+    };
+    dialog.showModal();
   }
 
-  // Elements
-  const statusBadge = $("#status-badge");
-  const btnStart    = $("#start-btn");
-  const btnStop     = $("#stop-btn");
-  const logOut      = $("#log-output");
-  const logBox      = $(".log-container");
-
-  // Boot values
-  if (window.UI_BOOT) {
-    // Path info moved to Settings > General > Paths
+  function confirmAction(title, message, label, danger = false, items = []) {
+    return new Promise(resolve => {
+      const dialog = document.createElement("dialog");
+      dialog.innerHTML = `<form method="dialog" class="modal-content">
+        <h3>${escapeHtml(title)}</h3><p>${escapeHtml(message)}</p>
+        ${items.length ? `<ul class="delete-list">${items.map(item => `<li>${escapeHtml(item.path)}</li>`).join("")}</ul>` : ""}
+        <div class="modal-actions"><button class="btn modal-cancel" autofocus>Cancel</button>
+          <button class="btn modal-confirm ${danger ? "btn-danger" : "btn-primary"}" value="yes">${escapeHtml(label)}</button>
+        </div></form>`;
+      showDialog(dialog, () => resolve(dialog.returnValue === "yes"));
+    });
   }
 
-  // ----- View & Tabs -----
-  const settingsSubnav = $("#settings-subnav");
-  const settingsNavItem = $(".nav-item[data-view='settings']");
+  const drawer = $("#navigation");
+  const menu = $("#menu-open");
+  const compact = matchMedia("(max-width: 960px)");
+  function syncDrawer() {
+    if (drawer.open) drawer.close();
+    if (!compact.matches) drawer.show();
+  }
+  syncDrawer();
+  compact.addEventListener("change", syncDrawer);
+  menu.addEventListener("click", () => {
+    drawer.showModal();
+    menu.setAttribute("aria-expanded", "true");
+    $(".nav-item[aria-current]").focus();
+  });
+  drawer.addEventListener("close", () => menu.setAttribute("aria-expanded", "false"));
+  $("#menu-close").addEventListener("click", () => drawer.close());
+  drawer.addEventListener("click", e => {
+    if (e.target === drawer && e.clientX > drawer.getBoundingClientRect().right) drawer.close();
+  });
 
-  $$(".nav-item").forEach(b => b.addEventListener("click", () => {
-    const view = b.dataset.view;
-
-    // Handle settings toggle
-    if (view === "settings") {
-      // Toggle subnav visibility
-      const isExpanded = settingsSubnav.classList.contains("expanded");
-      if (isExpanded) {
-        settingsSubnav.classList.remove("expanded");
-        settingsNavItem.classList.remove("expanded");
-      } else {
-        settingsSubnav.classList.add("expanded");
-        settingsNavItem.classList.add("expanded");
-        // Show settings view
-        $$(".nav-item").forEach(x => x.classList.remove("active"));
-        b.classList.add("active");
-        $$(".view").forEach(v => v.classList.toggle("visible", v.id === "view-settings"));
-        // Select first section if none selected
-        if (!currentSection && Object.keys(settingsSchema).length > 0) {
-          showSettingsSection(Object.keys(settingsSchema)[0]);
-        }
-      }
-      return;
+  let currentView = "movies";
+  const viewPositions = new Map();
+  function navigate(view) {
+    viewPositions.set(currentView, window.scrollY);
+    currentView = view;
+    const link = $(`.nav-item[data-view="${view}"]`);
+    $(".nav-item[aria-current]")?.removeAttribute("aria-current");
+    link.setAttribute("aria-current", "page");
+    $("#page-title").textContent = link.textContent;
+    document.title = `${link.textContent} | Transcodarr`;
+    if (compact.matches && drawer.open) drawer.close();
+    $$(".view").forEach(v => v.hidden = v.id !== "view-" + view);
+    $("#main").focus({preventScroll:true});
+    window.scrollTo(0, viewPositions.get(view) || 0);
+    if (view === "logs") scrollToBottom();
+    if (mediaPolling) {
+      const list = lists.find(item => item.key === view);
+      if (list) fetchPage(list);
     }
+    checkStatsView();
+  }
+  $$(".nav-item[data-view]").forEach(b => b.addEventListener("click", () => navigate(b.dataset.view)));
+  document.addEventListener("keydown", e => {
+    if (e.key !== "/" || e.ctrlKey || e.altKey || e.metaKey || $("dialog:modal") ||
+        e.target.matches("input,select,textarea,[contenteditable]")) return;
+    const input = $('.media-view:not([hidden]) input[type="search"]');
+    if (input) { e.preventDefault(); input.focus(); }
+  });
+  const scrollTopButton = $("#scroll-top-btn");
+  window.addEventListener("scroll", () => scrollTopButton.hidden = window.scrollY < 350, {passive:true});
+  scrollTopButton.onclick = () => {
+    window.scrollTo({top:0, behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"});
+    $("#main").focus({preventScroll:true});
+  };
 
-    // Normal nav handling for other views
-    $$(".nav-item").forEach(x => x.classList.remove("active"));
-    b.classList.add("active");
-    $$(".view").forEach(v => v.classList.toggle("visible", v.id === `view-${view}`));
-    // Collapse settings subnav when switching to other views
-    settingsSubnav.classList.remove("expanded");
-    settingsNavItem.classList.remove("expanded");
-  }));
+  const btnStart = $("#start-btn");
+  const btnStop = $("#stop-btn");
+  const logOut = $("#log-output");
+  const logBox = $(".log-container");
+  let workerStatus = {};
+  let autoRunning = null;
 
-  $$(".tab").forEach(t => t.addEventListener("click", () => {
-    $$(".tab").forEach(x => x.classList.remove("active"));
-    t.classList.add("active");
-    const tab = t.dataset.tab;
-    $$(".tabpane").forEach(p => p.classList.toggle("visible", p.id === `tab-${tab}`));
-  }));
+  // Control and worker snapshots arrive independently, including on reconnect.
+  function updatePoolStates() {
+    const {auto_workers, manual_workers, can_accept} = workerStatus;
+    const auto = auto_workers == null || autoRunning == null ? "Unknown" :
+      !auto_workers ? "Off" : autoRunning ? "Running" : "Stopped";
+    const manual = manual_workers == null ? "Unknown" :
+      !manual_workers ? "Off" : can_accept ? "Ready" : "Busy";
+    for (const [kind, state] of [["auto", auto], ["manual", manual]]) {
+      const badge = $("#" + kind + "-state");
+      if (badge.textContent !== state) badge.textContent = badge.dataset.state = state;
+    }
+  }
 
-  // ----- Status -----
   function setRunningUI(running) {
-    if (running) {
-      statusBadge.textContent = "Running";
-      statusBadge.className = "badge badge-running";
-      btnStart.disabled = true; btnStop.disabled = false;
-    } else {
-      statusBadge.textContent = "Stopped";
-      statusBadge.className = "badge badge-stopped";
-      btnStart.disabled = false; btnStop.disabled = true;
-    }
+    autoRunning = running;
+    updatePoolStates();
+    btnStart.hidden = !!running;
+    btnStop.hidden = !running;
+    btnStart.disabled = running == null;
+    btnStop.disabled = running == null;
   }
-
   async function updateStatus() {
     try {
-      const r = await fetch(`${API}/status`, {headers:{Accept:"application/json"}, cache:"no-store"});
-      const d = r.ok ? await r.json() : {};
-      const running = (d.status || d.running) === "running" || d.running === true;
-      setRunningUI(running);
-      // Path display handled in Settings > General > Paths
-    } catch {
-      setRunningUI(false);
-    }
+      const response = await fetch(API + "/status", {cache:"no-store"});
+      if (!response.ok) throw Error();
+      _applyStatus(await response.json());
+    } catch { setRunningUI(null); }
   }
+
+  function _applyWorkers(data) {
+    workerStatus = data || {};
+    let totalActive = 0;
+    for (const kind of ["auto","manual"]) {
+      const count = workerStatus[kind + "_workers"];
+      const active = workerStatus[`active_${kind}_jobs`] || 0;
+      totalActive += active;
+      const display = $(`#${kind}-worker-count`);
+      display.textContent = count == null ? "—" : `${active} / ${count}`;
+      display.parentElement.classList.toggle("full", count > 0 && active >= count);
+    }
+    updatePoolStates();
+    const queued = workerStatus.queued_jobs || 0;
+    $("#queue-count").textContent = data ? queued : "—";
+    $("#queue-count").classList.toggle("idle", !queued);
+    $(".worker-activity").classList.toggle("idle", !totalActive);
+    $("#active-jobs").textContent = data ? `${totalActive} active` : "Unknown";
+    $("#queued-jobs").textContent = data ? `${queued} queued` : "";
+    for (const list of lists) updateSelection(list);
+  }
+
+  async function updateWorkerStatus() {
+    try {
+      const response = await fetch(API + "/workers/status", {cache:"no-store"});
+      if (!response.ok) throw Error();
+      _applyWorkers(await response.json());
+    } catch { _applyWorkers(null); }
+  }
+
+  for (const button of [btnStart,btnStop]) {
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const response = await fetch(API + (button === btnStart ? "/start" : "/stop"), {method:"POST"});
+        if (!response.ok) throw Error("Could not change automatic processing.");
+      } catch (e) { showToast({error:e.message}); }
+      await updateStatus();
+      if (button.hidden) (button === btnStart ? btnStop : btnStart).focus();
+    };
+  }
+
 
   // ----- Logs (byte-offset tail) -----
   let tailPos   = 0;
@@ -159,10 +202,14 @@
     return logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 8;
   }
   function scrollToBottom(){ logBox.scrollTop = logBox.scrollHeight; }
+  // Provider network errors can include the request URL and its credentials.
+  function maskCredentials(text) {
+    return String(text).replace(/([?&](?:api_?key|token|password|access_token)=)[^&\s"']+/gi,"$1••••••");
+  }
   function appendText(txt){
     if (!txt) return;
     const stick = atBottom();
-    logOut.textContent += txt.replace(/\r\n/g, "\n");
+    logOut.textContent += maskCredentials(txt).replace(/\r\n/g, "\n");
     // Hard cap
     const lines = logOut.textContent.split("\n");
     if (lines.length > 5000) logOut.textContent = lines.slice(-5000).join("\n");
@@ -176,1327 +223,504 @@
       if (tailInode) url.searchParams.set("inode", tailInode);
       const r = await fetch(url, {headers:{Accept:"application/json"}, cache:"no-store"});
       if (!r.ok) return;
-      const d = await r.json(); // {text,pos,inode,reset}
-      if (d.reset || (tailInode && d.inode && d.inode !== tailInode)) {
-        logOut.textContent = "";
-      }
-      if (typeof d.text === "string" && d.text.length) appendText(d.text);
-      if (typeof d.pos === "number") tailPos = d.pos;
-      if (d.inode) tailInode = d.inode;
+      _applyLogChunk(await r.json());
     } catch {}
   }
 
   $("#clear-log").addEventListener("click", () => { logOut.textContent = ""; });
 
-// Skeleton loaders
-function moviesSkeleton(n = 6) {
-  return Array(n).fill(`
-    <tr class="skeleton-row">
-      <td class="select-cell"></td>
-      <td class="poster-cell"><div class="skeleton skeleton-poster"></div></td>
-      <td><div class="skeleton skeleton-text"></div><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-    </tr>
-  `).join("");
-}
+  // A single server-ordered list backs both layouts. Never re-filter an individual page.
+  const pageSize = 50;
+  const lists = $$(".media-view").map(root => ({
+    root, type:root.dataset.type, key:root.id.slice(5),
+    items:[], page:0, total:0, hasMore:false, scanning:false,
+    search:root.querySelector('[type="search"]'), status:root.querySelector(".table-filters select"),
+    sort:root.querySelector(".tile-sort-select"), grid:root.querySelector(".media-tile-grid"),
+    table:root.querySelector(".table-wrap"), body:root.querySelector("tbody"),
+    state:root.querySelector(".list-state"), refresh:root.querySelector(".refresh"),
+    selected:new Set(), excluded:new Set(), all:false, anchor:null
+  }));
 
-function tvSkeleton(n = 6) {
-  return Array(n).fill(`
-    <tr class="skeleton-row">
-      <td class="select-cell"></td>
-      <td class="poster-cell"><div class="skeleton skeleton-poster"></div></td>
-      <td><div class="skeleton skeleton-text"></div><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-      <td><div class="skeleton skeleton-text-sm"></div></td>
-    </tr>
-  `).join("");
-}
+  function setScanning(list, scanning, count) {
+    list.scanning = scanning;
+    list.refresh.disabled = scanning;
+    list.refresh.classList.toggle("scanning", scanning);
+    list.refresh.title = scanning ? `Scanning ${count ?? ""}` : list.type === "tv" ? "Refresh TV shows" : "Refresh movies";
+    list.refresh.setAttribute("aria-label", list.refresh.title);
+    list.root.querySelector(".media-stats").textContent = scanning ? list.refresh.title :
+      `${list.items.length.toLocaleString()} of ${list.total.toLocaleString()}`;
+  }
 
-// Worker pool status
-let workerStatus = { active_manual_jobs: 0, active_auto_jobs: 0, manual_workers: 0, auto_workers: 2, can_accept: false };
+  function mediaUrl(list, page, size, force) {
+    const [sort, sort_order] = list.sort.value.split(":");
+    const params = new URLSearchParams({page, page_size:size, sort, sort_order,
+      status:list.status.value, q:list.search.value.trim()});
+    if (force) params.set("refresh", "1");
+    return `${API}/media/${list.key}?${params}`;
+  }
 
-async function updateWorkerStatus() {
-  try {
-    const r = await fetch(`${API}/workers/status`, {headers:{Accept:"application/json"}, cache:"no-store"});
-    if (r.ok) {
-      workerStatus = await r.json();
-      const mw = workerStatus.manual_workers || 0;
-      const aw = workerStatus.auto_workers || 0;
-      const am = workerStatus.active_manual_jobs || 0;
-      const aa = workerStatus.active_auto_jobs || 0;
+  function clearSelection(list) {
+    list.selected.clear();
+    list.excluded.clear();
+    list.all = false;
+    list.anchor = null;
+  }
 
-      // Auto pill
-      const autoCount = $("#auto-worker-count");
-      const autoPill = $("#auto-workers");
-      if (autoCount) autoCount.textContent = aw > 0 ? `${aa}/${aw}` : "off";
-      if (autoPill) {
-        autoPill.classList.toggle("busy", aw > 0 && aa >= aw);
-        autoPill.classList.toggle("off", aw === 0);
-      }
-      const autoGroup = $("#auto-group");
-      if (autoGroup) autoGroup.title = aw > 0 ? `Auto: ${aa} active / ${aw} workers` : "Auto: disabled";
+  function isSelected(list, path) {
+    return list.all ? !list.excluded.has(path) : list.selected.has(path);
+  }
 
-      // Manual pill
-      const manualCount = $("#manual-worker-count");
-      const manualPill = $("#manual-workers");
-      if (manualCount) manualCount.textContent = mw > 0 ? `${am}/${mw}` : "off";
-      if (manualPill) {
-        manualPill.classList.toggle("busy", mw > 0 && am >= mw);
-        manualPill.classList.toggle("off", mw === 0);
-      }
+  function selectPaths(list, paths, checked) {
+    const set = list.all ? list.excluded : list.selected;
+    for (const path of paths) {
+      if (checked !== list.all) set.add(path);
+      else set.delete(path);
+    }
+    updateSelection(list);
+  }
 
-      // Manual badge
-      const manualBadge = $("#manual-badge");
-      if (manualBadge) {
-        if (mw === 0) {
-          manualBadge.textContent = "Off";
-          manualBadge.className = "badge badge-off";
-        } else if (am >= mw) {
-          manualBadge.textContent = "Busy";
-          manualBadge.className = "badge badge-busy";
-        } else {
-          manualBadge.textContent = "Ready";
-          manualBadge.className = "badge badge-ready";
+  function updateSelection(list) {
+    const {root, items, all} = list;
+    const count = all ? Math.max(0, list.total - list.excluded.size) : list.selected.size;
+    const loaded = items.filter(i => isSelected(list, i.path));
+    const checkbox = root.querySelector(".select-all");
+    checkbox.disabled = !items.length;
+    checkbox.checked = !!items.length && loaded.length === items.length;
+    checkbox.indeterminate = !!loaded.length && !checkbox.checked;
+    for (const cb of root.querySelectorAll(".row-select")) {
+      const row = cb.closest("[data-row-key]");
+      cb.checked = isSelected(list, row.dataset.rowKey);
+      row.classList.toggle("selected", cb.checked);
+    }
+    root.querySelector(".bulk-actions").hidden = !count && !all;
+    root.querySelector(".bulk-count").textContent = `${count.toLocaleString()} selected`;
+    const more = root.querySelector(".select-matching");
+    more.hidden = all || !checkbox.checked || list.total <= items.length;
+    more.textContent = `Select all ${list.total.toLocaleString()} matching`;
+    for (const b of root.querySelectorAll(".bulk-buttons button")) {
+      const action = b.dataset.action;
+      b.disabled = list.busy || !count || (!all && !loaded.some(item => eligibleFor(action,item))) ||
+        (action === "transcode" && !workerStatus.can_accept);
+    }
+  }
+
+  function eligibleFor(action, item) {
+    if (action === "delete") return item.status === "ready";
+    if (item.ignored) return false;
+    if (action === "ignore") return item.status === "pending";
+    return action === "enrich" || ["ready","pending"].includes(item.status);
+  }
+
+  function setLayout(list, mode) {
+    list.mode = mode === "tile" ? "tile" : "table";
+    list.table.hidden = list.mode === "tile";
+    list.grid.hidden = !list.table.hidden;
+    list.root.querySelectorAll(".view-toggle").forEach(b =>
+      b.setAttribute("aria-pressed", String(b.dataset.view === list.mode)));
+    renderList(list);
+  }
+
+  function actionHtml(item) {
+    const button = (action, glyph, title, text = "") =>
+      `<button class="btn btn-${action}" data-action="${action}" title="${title}" aria-label="${title}">${icon(glyph)}${text}</button>`;
+    if (["queued","processing","re-encoding"].includes(item.status)) {
+      return button("stop", "stop", "Stop this job", "Stop job");
+    }
+    if (item.status === "pending" && item.ignored) return button("ignore", "check", "Remove from ignore list", "Unignore");
+    let html = button("transcode", "play", "Transcode with current settings", "Transcode");
+    html += button("enrich", "metadata", "Get metadata");
+    if (item.status === "pending") {
+      html += button("subs", "subs", "Search subtitles");
+      html += button("delete-subs", "trash", "Delete subtitles");
+      html += button("ignore", "ignore", "Ignore automatic transcoding");
+    }
+    return html;
+  }
+
+  function statusHtml(item) {
+    const status = item.status === "pending" && item.ignored ? "ignored" : item.status || "ready";
+    if (status === "processing" || status === "re-encoding") {
+      const pct = Math.max(0, Math.min(100, Math.round((status === "processing" ? item.progress : item.reencode_progress) || 0)));
+      return `<span class="progress">${status === "processing" ? "Encoding" : "Re-encode"} ${pct}%
+        <progress value="${pct}" max="100" aria-label="Transcode progress"></progress></span>`;
+    }
+    const labels = {ready:"Ready", pending:"Pending", queued:"Queued", ignored:"Ignored"};
+    return `<span class="status-badge status-${escapeHtml(status)}">${labels[status] || escapeHtml(status)}</span>`;
+  }
+
+  function episodeLabel(item) {
+    if (item.season == null || item.episode == null) return "";
+    const pad = n => String(n).padStart(2,"0");
+    const range = item.episodes?.length > 1 ? `${pad(item.episodes[0])}-E${pad(item.episodes.at(-1))}` : pad(item.episode);
+    return `S${pad(item.season)}E${range}`;
+  }
+
+  function rowHtml(list, item) {
+    const tile = list.mode === "tile";
+    const tv = list.type === "tv";
+    const title = escapeHtml((tv ? item.show : item.title) || "Untitled");
+    const subtitle = tv ? episodeLabel(item) : item.year;
+    const size = item.size_gb != null ? item.size_gb.toFixed(2) + "\u00a0GB" : "";
+    const resolution = fmtRes(item.resolution);
+    const details = [item.runtime_min && item.runtime_min + " min", item.vcodec].filter(Boolean);
+    const summary = [subtitle, resolution, size].filter(Boolean);
+    const elapsed = item.status === "processing" ? item.elapsed_fmt :
+      item.status === "re-encoding" ? item.reencode_elapsed_fmt : null;
+    if (elapsed) summary.push(elapsed);
+    const date = elapsed || item.mtime_fmt || "";
+    const key = `data-row-key="${escapeHtml(item.path)}"`;
+    const select = `<input type="checkbox" class="row-select" aria-label="Select ${title} ${escapeHtml(subtitle)}">`;
+    const poster = `<div class="poster">${icon(tv ? "tv" : "movies")}${item.poster ?
+      `<img src="${escapeHtml(item.poster)}" loading="lazy" alt="">` : ""}</div>`;
+    const info = `<button class="title-clickable" data-action="details">${title}</button>
+      ${tv && item.title ? `<span class="episode-title">${escapeHtml(item.title)}</span>` : ""}
+      <span class="title-summary">${escapeHtml(summary.join(" · "))}</span>
+      <span class="title-meta">${escapeHtml(details.join(" · "))}</span>`;
+    const actions = `<div class="action-btns">${actionHtml(item)}</div>`;
+    if (tile) return `<article class="media-tile" ${key}>
+      ${select}${poster}<div class="tile-body">${info}${statusHtml(item)}${actions}</div></article>`;
+    return `<tr ${key}>
+      <td class="select-cell">${select}</td><td class="poster-cell">${poster}</td>
+      <td class="title-cell">${info}</td>
+      <td class="detail-cell">${escapeHtml(subtitle)}</td>
+      <td class="detail-cell">${escapeHtml(resolution)}</td>
+      <td class="detail-cell">${size}</td>
+      <td class="changed-cell">${escapeHtml(date)}</td>
+      <td class="status-cell">${statusHtml(item)}</td>
+      <td class="action-cell">${actions}</td></tr>`;
+  }
+
+  // Reuse rows by path, including the focused control during progress updates.
+  function renderList(list) {
+    const tile = list.mode === "tile";
+    const container = tile ? list.grid : list.body;
+    (tile ? list.body : list.grid).replaceChildren();
+    const existing = new Map(Array.from(container.children, row => [row.dataset.rowKey, row]));
+    let cursor = container.firstElementChild;
+    const active = document.activeElement;
+    for (const item of list.items) {
+      let row = existing.get(item.path);
+      existing.delete(item.path);
+      if (row && row.mediaItem !== item && JSON.stringify(row.mediaItem) !== JSON.stringify(item)) {
+        const focused = row.contains(active);
+        row.insertAdjacentHTML("beforebegin", rowHtml(list,item));
+        const fresh = row.previousElementSibling;
+        if (cursor === row) cursor = fresh;
+        row.remove();
+        row = fresh;
+        if (focused) {
+          const selector = active.dataset.action ? `[data-action="${active.dataset.action}"]` : ".row-select";
+          (row.querySelector(selector) || row.querySelector(".title-clickable")).focus({preventScroll:true});
         }
       }
-      const manualGroup = $("#manual-group");
-      if (manualGroup) manualGroup.title = mw > 0 ? `Manual: ${am} active / ${mw} workers` : "Manual: disabled";
+      if (!row) {
+        const fragment = document.createElement("template");
+        fragment.innerHTML = rowHtml(list,item);
+        row = fragment.content.firstElementChild;
+      }
+      if (row !== cursor) container.insertBefore(row,cursor);
+      row.mediaItem = item;
+      cursor = row.nextElementSibling;
     }
-  } catch {}
-}
-
-// Action buttons for items
-function actionHtml(item, type, idx) {
-  const isIgnored = item.ignored === true;
-  const isProcessing = item.status === "processing" || item.status === "queued";
-
-  // Subs button available for non-ignored, non-processing items
-  const subsBtn = (isIgnored || isProcessing)
-    ? ""
-    : `<button class="btn btn-sm btn-subs" data-type="${type}" data-idx="${idx}" title="Manual subtitle search">&#128269;</button>`;
-
-  // Show stop button for processing/queued items
-  if (isProcessing) {
-    return `<div class="action-btns"><button class="btn btn-sm btn-stop" data-type="${type}" data-idx="${idx}" title="Stop transcode">Stop</button></div>`;
+    existing.forEach(row => row.remove());
+    const ready = list.items.filter(item => item.status === "ready");
+    const gb = ready.reduce((sum,item) => sum + (item.size_gb || 0),0);
+    const formatted = gb >= 1000 ? `${(gb/1000).toFixed(2)} TB` : `${gb.toFixed(1)} GB`;
+    list.root.querySelector(".loaded-size").textContent = ready.length ?
+      `${ready.length.toLocaleString()} ready in loaded results · ${formatted}` : "";
+    updateSelection(list);
   }
 
-  // Show stop button for re-encoding items
-  if (item.status === "re-encoding") {
-    return `<div class="action-btns"><button class="btn btn-sm btn-stop" data-type="${type}" data-idx="${idx}" title="Stop re-encode">Stop</button></div>`;
-  }
-
-  // Ready items get a transcode button + get meta
-  if (item.status === "ready") {
-    const transcodeBtn = `<button class="btn btn-sm btn-transcode" data-type="${type}" data-idx="${idx}" title="Transcode with current settings">Transcode</button>`;
-    const enrichBtn = `<button class="btn btn-sm btn-enrich" data-type="${type}" data-idx="${idx}" title="Fetch metadata, NFO, poster">Meta</button>`;
-    return `<div class="action-btns">${enrichBtn}${transcodeBtn}</div>`;
-  }
-
-  // Only show transcode/ignore for pending items
-  if (item.status !== "pending") {
-    return subsBtn ? `<div class="action-btns">${subsBtn}</div>` : "";
-  }
-
-  const ignoreClass = isIgnored ? "btn-ignore active" : "btn-ignore";
-  const ignoreTitle = isIgnored ? "Remove from ignore list" : "Add to ignore list (skip auto-transcode)";
-
-  // Don't show transcode button if ignored
-  const transcodeBtn = isIgnored
-    ? ""
-    : `<button class="btn btn-sm btn-transcode" data-type="${type}" data-idx="${idx}" title="Queue manual transcode">Transcode</button>`;
-
-  // Delete subs button for pending non-ignored items
-  const deleteSubsBtn = isIgnored
-    ? ""
-    : `<button class="btn btn-sm btn-delete-subs" data-type="${type}" data-idx="${idx}" title="Delete existing subtitles">&#128465;</button>`;
-
-  // Get metadata button
-  const enrichBtn = isIgnored
-    ? ""
-    : `<button class="btn btn-sm btn-enrich" data-type="${type}" data-idx="${idx}" title="Fetch metadata, NFO, poster">Meta</button>`;
-
-  return `
-    <div class="action-btns">
-      ${subsBtn}
-      ${deleteSubsBtn}
-      ${enrichBtn}
-      ${transcodeBtn}
-      <button class="${ignoreClass}" data-type="${type}" data-idx="${idx}" title="${ignoreTitle}">
-        ${isIgnored ? "&#10003;" : "&#8709;"}
-      </button>
-    </div>
-  `;
-}
-
-async function handleEnrichClick(item, type) {
-  const btn = event ? event.target : null;
-  const origText = btn ? btn.textContent : "";
-  if (btn) { btn.textContent = "..."; btn.disabled = true; }
-
-  try {
-    const r = await fetch(`${API}/media/enrich`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ path: item.path, force: true })
-    });
-    const result = await r.json();
-    if (r.ok) {
-      const parts = [];
-      if (result.nfo_written) parts.push("NFO");
-      if (result.poster_downloaded) parts.push("Poster");
-      const msg = parts.length > 0 ? parts.join(" + ") + " saved" : "No new metadata found";
-      showSubsToast({ _custom: msg });
-    } else {
-      showSubsToast({ error: result.error || "Enrichment failed" });
-    }
-  } catch (e) {
-    showSubsToast({ error: e.message });
-  } finally {
-    if (btn) { btn.textContent = origText; btn.disabled = false; }
-  }
-}
-
-async function handleTranscodeClick(item, type) {
-  if ((workerStatus.manual_workers || 0) <= 0) {
-    alert("Manual transcoding is disabled (MANUAL_WORKERS=0). Enable it in Settings > Advanced.");
-    return;
-  }
-  if (!workerStatus.can_accept) {
-    alert("All manual workers are busy. Please wait.");
-    return;
-  }
-
-  const data = {
-    file_path: item.path,
-    media_type: type,
-  };
-
-  if (type === "movie") {
-    data.title = item.title;
-    data.year = item.year;
-  } else {
-    data.show = item.show;
-    data.season = item.season;
-    data.episode = item.episode;
-    data.title = item.title;
-  }
-
-  try {
-    const r = await fetch(`${API}/transcode/manual`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(data)
-    });
-    const result = await r.json();
-
-    if (r.ok) {
-      // Refresh tables to show processing status
-      if (type === "movie") loadMovies(false);
-      else loadTV(false);
-      updateWorkerStatus();
-    } else {
-      alert(`Failed to queue: ${result.error || "Unknown error"}`);
-    }
-  } catch (e) {
-    alert(`Failed to queue: ${e.message}`);
-  }
-}
-
-async function handleStopClick(item, type) {
-  try {
-    const r = await fetch(`${API}/transcode/stop`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ file_path: item.source_path || item.path })
-    });
-    const result = await r.json();
-    if (r.ok) {
-      if (type === "movie") loadMovies(false);
-      else loadTV(false);
-      updateWorkerStatus();
-    } else {
-      alert(`Failed to stop: ${result.error || "Unknown error"}`);
-    }
-  } catch (e) {
-    alert(`Failed to stop: ${e.message}`);
-  }
-}
-
-async function handleIgnoreClick(item, type) {
-  try {
-    const r = await fetch(`${API}/media/ignore`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({
-        file_path: item.path,
-        action: "toggle"
-      })
-    });
-    const result = await r.json();
-
-    if (r.ok) {
-      // Refresh tables to show updated ignore status
-      if (type === "movie") loadMovies(false);
-      else loadTV(false);
-    } else {
-      alert(`Failed to toggle ignore: ${result.error || "Unknown error"}`);
-    }
-  } catch (e) {
-    alert(`Failed to toggle ignore: ${e.message}`);
-  }
-}
-
-// ----- Manual Subtitle Search -----
-function showSubtitleSearchModal(item, type) {
-  // Pre-fill values based on item type
-  let defaultQuery = "";
-  let defaultSeason = "";
-  let defaultEpisodes = "";
-
-  if (type === "movie") {
-    defaultQuery = item.title || "";
-    if (item.year) defaultQuery += ` ${item.year}`;
-  } else {
-    defaultQuery = item.show || "";
-    defaultSeason = item.season != null ? String(item.season) : "";
-    if (item.episodes && item.episodes.length > 0) {
-      defaultEpisodes = item.episodes.join(", ");
-    } else if (item.episode != null) {
-      defaultEpisodes = String(item.episode);
-    }
-  }
-
-  const modal = document.createElement("div");
-  modal.className = "modal-overlay";
-  modal.innerHTML = `
-    <div class="modal-content subs-search-modal">
-      <h3>Manual Subtitle Search</h3>
-      <p class="modal-hint">Override search parameters for: <strong>${type === "movie" ? (item.title || "Unknown") : (item.show || "Unknown")}</strong></p>
-      <div class="modal-field">
-        <label for="subs-query">Search Query</label>
-        <input type="text" id="subs-query" value="${escapeHtml(defaultQuery)}" placeholder="Movie or show title" autocomplete="off">
-      </div>
-      <div class="modal-field-row">
-        <div class="modal-field">
-          <label for="subs-season">Season <span class="field-optional">(optional)</span></label>
-          <input type="number" id="subs-season" value="${escapeHtml(defaultSeason)}" placeholder="e.g. 4" min="1" autocomplete="off">
-        </div>
-        <div class="modal-field">
-          <label for="subs-episodes">Episodes <span class="field-optional">(optional)</span></label>
-          <input type="text" id="subs-episodes" value="${escapeHtml(defaultEpisodes)}" placeholder="e.g. 28, 29, 30" autocomplete="off">
-        </div>
-      </div>
-      <div class="modal-field">
-        <label>Max Results</label>
-        <div class="toggle-group" id="subs-max-results">
-          <button type="button" class="toggle-btn" data-value="1">1</button>
-          <button type="button" class="toggle-btn active" data-value="3">3</button>
-          <button type="button" class="toggle-btn" data-value="5">5</button>
-          <button type="button" class="toggle-btn" data-value="8">8</button>
-        </div>
-      </div>
-      <div class="modal-actions">
-        <button class="btn btn-ghost modal-cancel">Cancel</button>
-        <button class="btn btn-primary modal-confirm">Search</button>
-      </div>
-    </div>
-  `;
-
-  document.body.appendChild(modal);
-
-  const queryInput = modal.querySelector("#subs-query");
-  const seasonInput = modal.querySelector("#subs-season");
-  const episodesInput = modal.querySelector("#subs-episodes");
-  const confirmBtn = modal.querySelector(".modal-confirm");
-  const toggleGroup = modal.querySelector("#subs-max-results");
-  let maxResults = 3;
-
-  // Toggle group handlers
-  toggleGroup.querySelectorAll(".toggle-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      toggleGroup.querySelectorAll(".toggle-btn").forEach(b => b.classList.remove("active"));
-      btn.classList.add("active");
-      maxResults = parseInt(btn.dataset.value, 10);
-    });
-  });
-
-  modal.querySelector(".modal-cancel").addEventListener("click", () => modal.remove());
-
-  confirmBtn.addEventListener("click", () => {
-    const query = queryInput.value.trim();
-    if (!query) {
-      alert("Search query is required");
+  // Reset only on an explicit filter/sort change. Refresh the loaded range in
+  // place for polling, scan completion and changes to stream membership.
+  async function fetchPage(list, {append=false, force=false} = {}) {
+    if (list.timer || (append && !list.hasMore)) return;
+    if (list.inflight) {
+      if (!append) {
+        list.refreshPending = true;
+        list.forcePending ||= force;
+      }
       return;
     }
-
-    // Close modal immediately
-    modal.remove();
-
-    // Show searching toast and run search
-    showSubsToast({ searching: true });
-    submitSubtitleSearch(item, query, seasonInput.value, episodesInput.value, maxResults);
-  });
-
-  // Close on overlay click
-  modal.addEventListener("click", (e) => {
-    if (e.target === modal) modal.remove();
-  });
-
-  // Close on Escape
-  const handleEscape = (e) => {
-    if (e.key === "Escape") {
-      modal.remove();
-      document.removeEventListener("keydown", handleEscape);
-    }
-  };
-  document.addEventListener("keydown", handleEscape);
-
-  queryInput.focus();
-  queryInput.select();
-}
-
-function submitSubtitleSearch(item, query, seasonStr, episodesStr, maxResults) {
-  const data = {
-    file_path: item.path,
-    search_query: query,
-    max_downloads: maxResults || 3
-  };
-
-  // Parse season (optional)
-  const season = parseInt(seasonStr, 10);
-  if (!isNaN(season) && season > 0) {
-    data.season = season;
-  }
-
-  // Parse episodes (optional, comma-separated)
-  if (episodesStr && episodesStr.trim()) {
-    const episodes = episodesStr.split(/[,\s]+/)
-      .map(s => parseInt(s.trim(), 10))
-      .filter(n => !isNaN(n) && n > 0);
-    if (episodes.length > 0) {
-      data.episodes = episodes;
-    }
-  }
-
-  fetch(`${API}/subtitles/search`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(data)
-  })
-    .then(r => r.json().then(result => ({ ok: r.ok, result })))
-    .then(({ ok, result }) => {
-      if (!ok) {
-        showSubsToast({ error: result.error || "Unknown error" });
-      } else {
-        showSubsToast(result);
+    const ctrl = new AbortController();
+    list.inflight = ctrl;
+    const page = append ? list.page + 1 : 1;
+    const size = append ? pageSize : Math.max(1,list.page) * pageSize;
+    if (!list.items.length || append) list.state.textContent = "Loading…";
+    list.root.setAttribute("aria-busy","true");
+    try {
+      const response = await fetch(mediaUrl(list,page,size,force), {cache:"no-store", signal:ctrl.signal});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (list.inflight !== ctrl) return;
+      const rows = new Map((append ? list.items : []).map(item => [item.path,item]));
+      for (const item of data.items) rows.set(item.path,item);
+      list.items = [...rows.values()];
+      list.page = append ? page : Math.max(1,Math.ceil(list.items.length / pageSize));
+      list.total = data.total_count;
+      list.hasMore = data.has_more;
+      if (!append) {
+        for (const path of list.selected) if (!rows.has(path)) list.selected.delete(path);
       }
-    })
-    .catch(e => {
-      showSubsToast({ error: e.message });
-    });
-}
-
-function showSubsToast(result) {
-  // Remove existing toast if any
-  const existing = document.querySelector(".subs-toast");
-  if (existing) existing.remove();
-
-  const toast = document.createElement("div");
-
-  if (result.searching) {
-    toast.className = "subs-toast searching";
-    toast.innerHTML = `<span class="toast-icon spin">&#128269;</span> Searching...`;
-    document.body.appendChild(toast);
-    return; // Don't auto-remove searching toast
-  }
-
-  if (result.deleting) {
-    toast.className = "subs-toast searching";
-    toast.innerHTML = `<span class="toast-icon spin">&#128465;</span> Deleting...`;
-    document.body.appendChild(toast);
-    return; // Don't auto-remove deleting toast
-  }
-
-  if (result.error) {
-    toast.className = "subs-toast error";
-    toast.innerHTML = `<span class="toast-icon">&#10007;</span> ${result.error}`;
-  } else if (result.deleted !== undefined) {
-    // Delete result
-    if (result.count > 0) {
-      toast.className = "subs-toast success";
-      toast.innerHTML = `<span class="toast-icon">&#10003;</span> Deleted ${result.count} subtitle(s)`;
-    } else {
-      toast.className = "subs-toast warning";
-      toast.innerHTML = `<span class="toast-icon">&#8709;</span> No subtitles found`;
-    }
-  } else if (result.saved && result.saved.length > 0) {
-    toast.className = "subs-toast success";
-    toast.innerHTML = `<span class="toast-icon">&#10003;</span> Saved ${result.saved.length} subtitle(s)`;
-  } else if (result.found > 0) {
-    toast.className = "subs-toast warning";
-    toast.innerHTML = `<span class="toast-icon">!</span> Found ${result.found} but none matched`;
-  } else {
-    toast.className = "subs-toast warning";
-    toast.innerHTML = `<span class="toast-icon">&#10007;</span> No subtitles found`;
-  }
-
-  // Override with custom message if provided
-  if (result._custom) {
-    toast.className = "subs-toast success";
-    toast.innerHTML = `<span class="toast-icon">&#10003;</span> ${result._custom}`;
-  }
-
-  // Custom searching message
-  if (result._searching && result._custom_searching) {
-    toast.className = "subs-toast searching";
-    toast.innerHTML = `<span class="toast-icon spin">&#9881;</span> ${result._custom_searching}`;
-    document.body.appendChild(toast);
-    return;
-  }
-
-  document.body.appendChild(toast);
-
-  // Auto-remove after 4 seconds
-  setTimeout(() => {
-    toast.classList.add("fade-out");
-    setTimeout(() => toast.remove(), 300);
-  }, 4000);
-}
-
-async function handleDeleteSubsClick(item, type) {
-  if (!confirm("Delete all subtitle files for this media?")) return;
-
-  showSubsToast({ deleting: true });
-
-  try {
-    const r = await fetch(`${API}/subtitles`, {
-      method: "DELETE",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ file_path: item.path })
-    });
-    const result = await r.json();
-
-    if (!r.ok) {
-      showSubsToast({ error: result.error || "Failed to delete" });
-    } else {
-      showSubsToast(result);
-    }
-  } catch (e) {
-    showSubsToast({ error: e.message });
-  }
-}
-
-// Modal handling
-let currentMediaItems = { movies: [], tv: [] };
-
-// Sort, filter, selection state
-let movieSort  = { col: "mtime", dir: "desc" };
-let tvSort     = { col: "mtime", dir: "desc" };
-let movieFilter = { text: "", status: "all" };
-let tvFilter    = { text: "", status: "all" };
-let displayedMovies = [];
-let displayedTV     = [];
-let movieSelection = new Set();
-let tvSelection    = new Set();
-let lastCheckedIdx = { movie: null, tv: null };
-
-function showMediaModal(item, type) {
-  const modal = $("#media-modal");
-  const posterImg = $("#modal-poster-img");
-
-  // Set poster
-  if (item.poster) {
-    posterImg.src = item.poster;
-    posterImg.style.display = "block";
-  } else {
-    posterImg.style.display = "none";
-  }
-
-  // Set title
-  if (type === "movie") {
-    $("#modal-title").textContent = item.title || "Unknown";
-    $("#modal-subtitle").textContent = item.year ? `(${item.year})` : "";
-  } else {
-    let ep = "";
-    if (item.season != null && item.episode != null) {
-      const s = String(item.season).padStart(2, "0");
-      if (item.episodes && item.episodes.length > 1) {
-        const first = String(item.episodes[0]).padStart(2, "0");
-        const last = String(item.episodes[item.episodes.length - 1]).padStart(2, "0");
-        ep = `S${s}E${first}-E${last}`;
-      } else {
-        ep = `S${s}E${String(item.episode).padStart(2, "0")}`;
-      }
-    }
-    // Strip any leading episode codes from title (e.g., "E11 - Title" or "S03E10 - Title")
-    let cleanTitle = (item.title || "").replace(/^[sS]?\d{0,2}[eE]\d{1,3}(?:[eE-]\d{1,3})*\s*[-–—]?\s*/g, "").trim();
-    $("#modal-title").textContent = item.show || "Unknown";
-    $("#modal-subtitle").textContent = ep ? `${ep} - ${cleanTitle}` : cleanTitle;
-  }
-
-  // Reset and hide description section initially
-  const descGroup = $("#modal-description-group");
-  descGroup.style.display = "none";
-  $("#modal-description").textContent = "";
-  $("#modal-genres").textContent = "";
-  $("#modal-rating").textContent = "";
-
-  // Fetch metadata (description, genres, rating) asynchronously
-  fetchMediaMetadata(item, type);
-
-  // File info
-  $("#modal-path").textContent = item.path || "-";
-  $("#modal-path").title = item.path || "";
-  $("#modal-size").textContent = item.size_gb != null ? `${item.size_gb.toFixed(2)} GB` : "-";
-  $("#modal-container").textContent = item.container ? item.container.toUpperCase() : "-";
-  $("#modal-mtime").textContent = item.mtime_fmt || "-";
-
-  // Video info
-  $("#modal-vcodec").textContent = item.vcodec || "-";
-  $("#modal-resolution").textContent = fmtRes(item.resolution);
-  $("#modal-fps").textContent = item.frame_rate ? `${item.frame_rate} fps` : "-";
-  $("#modal-vbitrate").textContent = item.video_bitrate_fmt || item.total_bitrate_fmt || "-";
-
-  // Audio info
-  $("#modal-acodec").textContent = item.acodec || "-";
-  $("#modal-channels").textContent = item.audio_channels_fmt || (item.audio_channels ? `${item.audio_channels} channels` : "-");
-  $("#modal-abitrate").textContent = item.audio_bitrate_fmt || "-";
-
-  // Transcode info (only show if we have data)
-  const transcodeGroup = $("#modal-transcode-group");
-  if (item.processed_at || item.processing_duration) {
-    transcodeGroup.style.display = "block";
-    $("#modal-processed").textContent = item.processed_at_fmt || "-";
-    $("#modal-duration").textContent = item.processing_duration_fmt || "-";
-    $("#modal-source-size").textContent = item.source_size_gb != null ? `${item.source_size_gb.toFixed(2)} GB` : "-";
-    $("#modal-compression").textContent = item.compression_ratio ? `${item.compression_ratio}x` : "-";
-  } else {
-    transcodeGroup.style.display = "none";
-  }
-
-  modal.classList.remove("hidden");
-}
-
-async function fetchMediaMetadata(item, type) {
-  try {
-    let url;
-    if (type === "movie") {
-      // Try to fetch by title and year
-      const params = new URLSearchParams();
-      if (item.title) params.append("title", item.title);
-      if (item.year) params.append("year", item.year);
-      url = `${API_BASE}/media/metadata/movie?${params}`;
-    } else {
-      // TV - fetch series metadata by show name
-      const params = new URLSearchParams();
-      if (item.show) params.append("title", item.show);
-      url = `${API_BASE}/media/metadata/series?${params}`;
-    }
-
-    const resp = await fetch(url);
-    if (!resp.ok) return;
-
-    const metadata = await resp.json();
-    if (metadata && metadata.description) {
-      const descGroup = $("#modal-description-group");
-      $("#modal-description").textContent = metadata.description;
-      descGroup.style.display = "block";
-
-      // Show genres if available
-      if (metadata.genres) {
-        $("#modal-genres").textContent = metadata.genres;
-      }
-
-      // Show rating if available
-      if (metadata.rating) {
-        $("#modal-rating").textContent = `Rating: ${metadata.rating}`;
-      }
-    }
-  } catch (e) {
-    console.debug("Failed to fetch metadata:", e);
-  }
-}
-
-function hideMediaModal() {
-  $("#media-modal").classList.add("hidden");
-}
-
-// Modal event listeners
-document.addEventListener("DOMContentLoaded", () => {
-  const modal = $("#media-modal");
-  if (modal) {
-    modal.querySelector(".modal-backdrop").addEventListener("click", hideMediaModal);
-    modal.querySelector(".modal-close").addEventListener("click", hideMediaModal);
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
-        hideMediaModal();
-      }
-    });
-  }
-});
-
-function posterHtml(url) {
-  if (url) {
-    return `<img class="poster-thumb" src="${url}" loading="lazy" onerror="this.outerHTML='<div class=\\'poster-placeholder\\'>🎬</div>'">`;
-  }
-  return `<div class="poster-placeholder">🎬</div>`;
-}
-
-function statusHtml(status, progress, ignored, reencodeProgress) {
-  if (status === "processing") {
-    const pct = progress != null ? Math.round(progress) : 0;
-    return `<span class="status-badge status-processing">${pct}%</span>`;
-  }
-  if (status === "queued") {
-    return `<span class="status-badge status-queued">Queued</span>`;
-  }
-  if (status === "re-encoding") {
-    const pct = reencodeProgress != null ? Math.round(reencodeProgress) : 0;
-    return `<span class="status-badge status-processing">${pct}%</span>`;
-  }
-  if (status === "pending") {
-    if (ignored) {
-      return `<span class="status-badge status-ignored">Ignored</span>`;
-    }
-    return `<span class="status-badge status-pending">Pending</span>`;
-  }
-  return `<span class="status-badge status-ready">Ready</span>`;
-}
-
-// Track scanning state for auto-refresh
-let moviesScanning = false;
-let tvScanning = false;
-let hasProcessingItems = false;
-
-// Track totals for stats display
-let movieStats = { count: 0, sizeGb: 0 };
-let tvStats = { count: 0, sizeGb: 0 };
-
-function updateMediaStats() {
-  const totalCount = movieStats.count + tvStats.count;
-  const totalSizeGb = movieStats.sizeGb + tvStats.sizeGb;
-
-  let sizeStr;
-  if (totalSizeGb >= 1000) {
-    sizeStr = `${(totalSizeGb / 1000).toFixed(2)} TB`;
-  } else {
-    sizeStr = `${totalSizeGb.toFixed(1)} GB`;
-  }
-
-  const statsEl = $("#stats-total");
-  if (statsEl) {
-    statsEl.innerHTML = `<span class="stat-value">${totalCount}</span> items · <span class="stat-value">${sizeStr}</span> total`;
-  }
-}
-
-// ----- Filter & Sort Pipeline -----
-function _statusKey(item) {
-  if (item.status === "processing" || item.status === "queued" || item.status === "re-encoding") return "processing";
-  if (item.status === "pending" && item.ignored) return "ignored";
-  if (item.status === "pending") return "pending";
-  return "ready";
-}
-
-function applyFilter(items, filter) {
-  let out = items;
-  if (filter.text) {
-    const q = filter.text.toLowerCase();
-    out = out.filter(d => {
-      const blob = (d.title || "") + " " + (d.show || "") + " " + (d.year || "");
-      return blob.toLowerCase().includes(q);
-    });
-  }
-  if (filter.status !== "all") {
-    out = out.filter(d => _statusKey(d) === filter.status);
-  }
-  return out;
-}
-
-function _resolutionRank(res) {
-  if (!res) return 0;
-  const m = res.match(/\d+x(\d+)/);
-  return m ? parseInt(m[1], 10) : 0;
-}
-
-function _statusRank(status, ignored) {
-  if (status === "processing") return 5;
-  if (status === "re-encoding") return 4.5;
-  if (status === "queued") return 4;
-  if (status === "pending" && !ignored) return 3;
-  if (status === "pending" && ignored) return 1;
-  return 0; // ready
-}
-
-function applySort(items, sort) {
-  const dir = sort.dir === "asc" ? 1 : -1;
-  return [...items].sort((a, b) => {
-    let cmp = 0;
-    switch (sort.col) {
-      case "title":
-      case "show":
-        cmp = (a[sort.col] || "").localeCompare(b[sort.col] || "");
-        break;
-      case "year":
-      case "size_gb":
-      case "mtime":
-        cmp = (a[sort.col] || 0) - (b[sort.col] || 0);
-        break;
-      case "episode": {
-        const aVal = (a.season || 0) * 10000 + (a.episode || 0);
-        const bVal = (b.season || 0) * 10000 + (b.episode || 0);
-        cmp = aVal - bVal;
-        break;
-      }
-      case "resolution":
-        cmp = _resolutionRank(a.resolution) - _resolutionRank(b.resolution);
-        break;
-      case "status":
-        cmp = _statusRank(a.status, a.ignored) - _statusRank(b.status, b.ignored);
-        break;
-    }
-    return cmp * dir;
-  });
-}
-
-function getDisplayedMovies() {
-  const filtered = applyFilter(currentMediaItems.movies, movieFilter);
-  displayedMovies = applySort(filtered, movieSort);
-  return displayedMovies;
-}
-
-function getDisplayedTV() {
-  const filtered = applyFilter(currentMediaItems.tv, tvFilter);
-  displayedTV = applySort(filtered, tvSort);
-  return displayedTV;
-}
-
-// ----- Thead Builders -----
-function _sortArrow(sort, col) {
-  if (sort.col !== col) return "";
-  return `<span class="sort-arrow">${sort.dir === "asc" ? "▲" : "▼"}</span>`;
-}
-
-function movieTheadHtml() {
-  const s = movieSort;
-  const cols = [
-    { key: null, label: '<input type="checkbox" class="select-all" data-type="movie">', cls: "select-cell", sortable: false },
-    { key: null, label: "", cls: "poster-cell", sortable: false },
-    { key: "title", label: "Title" },
-    { key: "year", label: "Year" },
-    { key: "resolution", label: "Resolution" },
-    { key: "size_gb", label: "Size" },
-    { key: "mtime", label: "Changed" },
-    { key: "status", label: "Status" },
-    { key: null, label: "Action", sortable: false },
-  ];
-  return "<tr>" + cols.map(c => {
-    if (c.sortable === false) return `<th class="${c.cls || ""}">${c.label}</th>`;
-    const active = s.col === c.key ? " sort-active" : "";
-    return `<th class="sortable${active}" data-sort="${c.key}">${c.label}${_sortArrow(s, c.key)}</th>`;
-  }).join("") + "</tr>";
-}
-
-function tvTheadHtml() {
-  const s = tvSort;
-  const cols = [
-    { key: null, label: '<input type="checkbox" class="select-all" data-type="tv">', cls: "select-cell", sortable: false },
-    { key: null, label: "", cls: "poster-cell", sortable: false },
-    { key: "show", label: "Series" },
-    { key: "episode", label: "Episode" },
-    { key: "resolution", label: "Resolution" },
-    { key: "size_gb", label: "Size" },
-    { key: "mtime", label: "Changed" },
-    { key: "status", label: "Status" },
-    { key: null, label: "Action", sortable: false },
-  ];
-  return "<tr>" + cols.map(c => {
-    if (c.sortable === false) return `<th class="${c.cls || ""}">${c.label}</th>`;
-    const active = s.col === c.key ? " sort-active" : "";
-    return `<th class="sortable${active}" data-sort="${c.key}">${c.label}${_sortArrow(s, c.key)}</th>`;
-  }).join("") + "</tr>";
-}
-
-// Cache last thead html so we don't re-bind sort/select-all listeners every render
-let _moviesTheadHtml = "";
-let _tvTheadHtml = "";
-
-function _movieRowSig(m) {
-  return JSON.stringify([
-    m.status, m.progress, m.ignored, m.mtime_fmt, m.size_gb, m.elapsed_fmt,
-    m.reencode_progress, m.title, m.year, m.resolution, m.runtime_min,
-    m.vcodec, m.poster, movieSelection.has(m.path),
-  ]);
-}
-
-function _buildMovieRowHtml(m) {
-  const runtime = m.runtime_min ? `${m.runtime_min} min` : "";
-  const codec = m.vcodec || "";
-  const meta = [runtime, codec].filter(Boolean).join(" · ");
-  const rowClass = m.status === "processing" ? "processing-row" : m.status === "queued" ? "queued-row" : m.status === "pending" ? "pending-row" : "";
-  const ignoredClass = m.ignored ? " ignored-row" : "";
-  const changed = m.status === "processing" ? (m.elapsed_fmt || "...") : (m.mtime_fmt || "-");
-  const checked = movieSelection.has(m.path) ? "checked" : "";
-  const key = encodeURIComponent(m.path);
-  return `
-    <tr class="${rowClass}${ignoredClass}" data-row-key="${key}">
-      <td class="select-cell"><input type="checkbox" class="row-select" data-type="movie" ${checked}></td>
-      <td class="poster-cell">${posterHtml(m.poster)}</td>
-      <td>
-        <div class="title-cell">
-          <span class="title-main title-clickable" data-type="movie">${m.title || "-"}</span>
-          ${meta ? `<span class="title-meta">${meta}</span>` : ""}
-        </div>
-      </td>
-      <td>${m.year ?? "-"}</td>
-      <td>${fmtRes(m.resolution)}</td>
-      <td>${m.size_gb != null ? `${m.size_gb.toFixed(2)} GB` : "-"}</td>
-      <td class="changed-cell">${changed}</td>
-      <td>${statusHtml(m.status, m.progress, m.ignored, m.reencode_progress)}</td>
-      <td class="action-cell">${actionHtml(m, "movie", "")}</td>
-    </tr>
-  `;
-}
-
-function _wireMovieRow(tr, item) {
-  const path = item.path;
-  const cb = tr.querySelector(".row-select");
-  if (cb) {
-    cb.addEventListener("click", (e) => {
-      const idx = displayedMovies.findIndex(d => d.path === path);
-      if (idx === -1) return;
-      if (e.shiftKey && lastCheckedIdx.movie !== null) {
-        const start = Math.min(lastCheckedIdx.movie, idx);
-        const end = Math.max(lastCheckedIdx.movie, idx);
-        for (let i = start; i <= end; i++) {
-          const it = displayedMovies[i];
-          if (!it) continue;
-          if (cb.checked) movieSelection.add(it.path);
-          else movieSelection.delete(it.path);
+      setScanning(list, !!data.scanning);
+      list.state.textContent = list.items.length ? "" :
+        data.scanning ? "Scanning library…" : list.search.value || list.status.value !== "all" ? "No matches" : "No media found";
+      renderList(list);
+      list.observer.unobserve(list.sentinel);
+      list.observer.observe(list.sentinel);
+    } catch (error) {
+      if (list.inflight !== ctrl || error.name === "AbortError") return;
+      list.state.innerHTML = 'Could not load media. <button class="btn">Retry</button>';
+      list.state.querySelector("button").onclick = () => fetchPage(list,{append,force});
+    } finally {
+      if (list.inflight === ctrl) {
+        list.inflight = null;
+        list.root.removeAttribute("aria-busy");
+        if (list.refreshPending) {
+          const force = list.forcePending;
+          list.refreshPending = list.forcePending = false;
+          fetchPage(list,{force});
         }
-      } else {
-        if (cb.checked) movieSelection.add(path);
-        else movieSelection.delete(path);
       }
-      lastCheckedIdx.movie = idx;
-      // Re-render — keyed diff will only repaint rows whose selection sig changed
-      renderMoviesTable(currentMediaItems.movies);
-    });
-  }
-  const titleEl = tr.querySelector(".title-clickable");
-  if (titleEl) {
-    titleEl.addEventListener("click", () => {
-      const live = currentMediaItems.movies.find(m => m.path === path) || item;
-      showMediaModal(live, "movie");
-    });
-  }
-  const handlers = [
-    [".btn-stop", handleStopClick],
-    [".btn-transcode", handleTranscodeClick],
-    [".btn-ignore", handleIgnoreClick],
-    [".btn-subs", showSubtitleSearchModal],
-    [".btn-delete-subs", handleDeleteSubsClick],
-    [".btn-enrich", handleEnrichClick],
-  ];
-  for (const [sel, fn] of handlers) {
-    tr.querySelectorAll(sel).forEach(el => {
-      el.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const live = currentMediaItems.movies.find(m => m.path === path) || item;
-        fn(live, "movie");
-      });
-    });
-  }
-}
-
-// ----- Tile renderers (movie + TV) — share state, sigs, wireRow with the table renderer -----
-function _movieTileSig(m) {
-  // Same axes as table sig; tile layout reuses the same data
-  return _movieRowSig(m);
-}
-
-function _buildMovieTileHtml(m) {
-  const rowClass = m.status === "processing" ? "processing-row" : m.status === "queued" ? "queued-row" : m.status === "pending" ? "pending-row" : "";
-  const ignoredClass = m.ignored ? " ignored-row" : "";
-  const checked = movieSelection.has(m.path) ? "checked" : "";
-  const key = encodeURIComponent(m.path);
-  const titleAttr = (m.title || "").replace(/"/g, "&quot;");
-
-  let statusPill = "";
-  if (m.status === "processing") statusPill = `<span class="tile-status-pill" style="background:rgba(90,169,255,.85)">${Math.round(m.progress || 0)}%</span>`;
-  else if (m.status === "queued") statusPill = `<span class="tile-status-pill" style="background:rgba(139,92,246,.85)">Queued</span>`;
-  else if (m.status === "pending") statusPill = `<span class="tile-status-pill" style="background:rgba(245,158,11,.85)">Pending</span>`;
-  else if (m.status === "re-encoding") statusPill = `<span class="tile-status-pill" style="background:rgba(90,169,255,.85)">Re-enc ${Math.round(m.reencode_progress || 0)}%</span>`;
-  else if (m.ignored) statusPill = `<span class="tile-status-pill" style="background:rgba(120,120,120,.85)">Ignored</span>`;
-
-  let progressOverlay = "";
-  if (m.status === "processing") {
-    const pct = Math.round(m.progress || 0);
-    progressOverlay = `<div class="tile-progress-overlay"><div class="tile-progress-bar"><div style="width:${pct}%"></div></div><div class="tile-progress-text"><span>${pct}%</span><span>${m.elapsed_fmt || ""}</span></div></div>`;
-  } else if (m.status === "re-encoding") {
-    const pct = Math.round(m.reencode_progress || 0);
-    progressOverlay = `<div class="tile-progress-overlay"><div class="tile-progress-bar"><div style="width:${pct}%"></div></div><div class="tile-progress-text"><span>Re-encode ${pct}%</span><span>${m.reencode_elapsed_fmt || ""}</span></div></div>`;
-  }
-
-  const posterContent = m.poster
-    ? `<img src="${m.poster}" alt="" loading="lazy" onerror="this.style.display='none'">`
-    : `<div class="tile-no-poster">${m.title || "No poster"}</div>`;
-
-  const subtitle = [m.year, fmtRes(m.resolution), m.size_gb != null ? `${m.size_gb.toFixed(1)} GB` : null].filter(Boolean).join(" · ");
-
-  return `
-    <div class="media-tile ${rowClass}${ignoredClass}" data-row-key="${key}">
-      <div class="tile-poster-area">
-        <input type="checkbox" class="tile-checkbox row-select" ${checked} title="Select">
-        ${statusPill}
-        ${posterContent}
-        ${progressOverlay}
-      </div>
-      <div class="tile-body">
-        <div class="tile-title title-clickable" title="${titleAttr}">${m.title || "-"}</div>
-        ${subtitle ? `<div class="tile-meta">${subtitle}</div>` : ""}
-        <div class="tile-actions">${actionHtml(m, "movie", "")}</div>
-      </div>
-    </div>
-  `;
-}
-
-function _renderMoviesTiles(displayed, items) {
-  const grid = $("#movies-tile-grid");
-  if (!grid) return;
-  if (displayed.length === 0) {
-    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;color:var(--text-muted);text-align:center;padding:40px">${items.length === 0 ? "No movies found" : "No matches"}</div>`;
-    return;
-  }
-  patchTableRows(grid, displayed, {
-    keyFn: m => m.path,
-    sigFn: _movieTileSig,
-    buildRowFn: _buildMovieTileHtml,
-    wireRowFn: _wireMovieRow,  // identical click behavior — looks up by path
-  });
-}
-
-function renderMoviesTable(items) {
-  const body = $("#movies-body");
-  const thead = $("#movies-thead");
-  currentMediaItems.movies = items;
-
-  // Stats on raw (unfiltered) items
-  const readyItems = items.filter(m => m.status === "ready");
-  movieStats.count = readyItems.length;
-  movieStats.sizeGb = readyItems.reduce((sum, m) => sum + (m.size_gb || 0), 0);
-  updateMediaStats();
-
-  // Build displayed array through filter → sort pipeline
-  const displayed = getDisplayedMovies();
-
-  // Update thead only if content changed (reflects current sort indicators)
-  const newTheadHtml = movieTheadHtml();
-  if (_moviesTheadHtml !== newTheadHtml) {
-    thead.innerHTML = newTheadHtml;
-    _moviesTheadHtml = newTheadHtml;
-    thead.querySelectorAll("th.sortable").forEach(th => {
-      th.addEventListener("click", () => {
-        const col = th.dataset.sort;
-        if (movieSort.col === col) movieSort.dir = movieSort.dir === "asc" ? "desc" : "asc";
-        else { movieSort.col = col; movieSort.dir = "asc"; }
-        _moviesTheadHtml = "";  // force thead rebuild on next render so sort arrow updates
-        fetchPage("movie", { reset: true });
-      });
-    });
-    const selectAll = thead.querySelector(".select-all");
-    if (selectAll) {
-      selectAll.addEventListener("change", () => {
-        const dsp = getDisplayedMovies();
-        if (selectAll.checked) dsp.forEach(d => movieSelection.add(d.path));
-        else dsp.forEach(d => movieSelection.delete(d.path));
-        renderMoviesTable(currentMediaItems.movies);
-      });
     }
   }
 
-  if (displayed.length === 0) {
-    body.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:40px">${items.length === 0 ? "No movies found" : "No matches"}</td></tr>`;
-    _renderMoviesTiles(displayed, items);
-    updateBulkActionBar("movie");
-    updateSelectAllState("movie");
-    return;
-  }
-
-  hasProcessingItems = items.some(m => m.status === "processing" || m.status === "queued" || m.status === "pending" || m.status === "re-encoding") || hasProcessingItems;
-
-  patchTableRows(body, displayed, {
-    keyFn: m => m.path,
-    sigFn: _movieRowSig,
-    buildRowFn: _buildMovieRowHtml,
-    wireRowFn: _wireMovieRow,
-  });
-
-  // Mirror to tile grid — both views stay in sync regardless of which is visible
-  _renderMoviesTiles(displayed, items);
-
-  updateBulkActionBar("movie");
-  updateSelectAllState("movie");
-}
-
-// ----- Bulk Actions -----
-function updateBulkActionBar(type) {
-  const sel = type === "movie" ? movieSelection : tvSelection;
-  const displayed = type === "movie" ? displayedMovies : displayedTV;
-  const bar = $(`#${type}-bulk-actions`);
-  const countEl = $(`#${type}-bulk-count`);
-  if (!bar) return;
-
-  // Only count selected items that are currently displayed
-  const selectedDisplayed = displayed.filter(d => sel.has(d.path));
-  const count = selectedDisplayed.length;
-
-  if (count === 0) {
-    bar.classList.add("hidden");
-    return;
-  }
-
-  bar.classList.remove("hidden");
-  countEl.textContent = `${count} selected`;
-
-  // Enable/disable buttons based on selected statuses
-  const hasEncodable = selectedDisplayed.some(d => (d.status === "pending" || d.status === "ready") && !d.ignored);
-  const hasIgnorable = selectedDisplayed.some(d => d.status === "pending" && !d.ignored);
-  const hasReady = selectedDisplayed.some(d => d.status === "ready");
-
-  const transcodeBtn = bar.querySelector(".bulk-transcode");
-  const ignoreBtn = bar.querySelector(".bulk-ignore");
-  const deleteBtn = bar.querySelector(".bulk-delete");
-  if (transcodeBtn) transcodeBtn.disabled = !hasEncodable;
-  if (ignoreBtn) ignoreBtn.disabled = !hasIgnorable;
-  if (deleteBtn) deleteBtn.disabled = !hasReady;
-
-  _updateSelectAllBanner(type);
-}
-
-function updateSelectAllState(type) {
-  const sel = type === "movie" ? movieSelection : tvSelection;
-  const displayed = type === "movie" ? displayedMovies : displayedTV;
-  const thead = type === "movie" ? $("#movies-thead") : $("#tv-thead");
-  if (!thead) return;
-  const cb = thead.querySelector(".select-all");
-  if (!cb || displayed.length === 0) {
-    if (cb) { cb.checked = false; cb.indeterminate = false; }
-    return;
-  }
-  const selectedCount = displayed.filter(d => sel.has(d.path)).length;
-  cb.checked = selectedCount === displayed.length;
-  cb.indeterminate = selectedCount > 0 && selectedCount < displayed.length;
-}
-
-async function handleBulkTranscode(type) {
-  const store = type === "movie" ? movieStore : tvStore;
-  const flt = type === "movie" ? movieFilter : tvFilter;
-
-  // Select-all-matching path: use server-side bulk-by-filter endpoint
-  if (store.selectAllMatching) {
-    if (!confirm(`Queue ALL ${store.totalCount} matching items for transcoding?`)) return;
-    try {
-      const r = await fetch(`${API}/transcode/batch-by-filter`, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ media_type: type, filter: { q: flt.text, status: flt.status } }),
-      });
-      const result = await r.json();
-      if (r.ok) {
-        store.selectAllMatching = false;
-        if (type === "movie") loadMovies(false); else loadTV(false);
-        updateWorkerStatus();
-      } else {
-        alert(`Failed to queue batch: ${result.error || "Unknown error"}`);
-      }
-    } catch (e) { alert(`Error: ${e.message}`); }
-    return;
-  }
-
-  // Per-path path: existing behavior over loaded selection
-  const sel = type === "movie" ? movieSelection : tvSelection;
-  const displayed = type === "movie" ? displayedMovies : displayedTV;
-  const eligible = displayed.filter(d => sel.has(d.path) && (d.status === "pending" || d.status === "ready") && !d.ignored);
-
-  if (eligible.length === 0) { alert("No eligible items selected."); return; }
-  if (!confirm(`Queue ${eligible.length} item(s) for transcoding? They will be processed sequentially by a single worker.`)) return;
-
-  const items = eligible.map(item => {
-    const entry = { file_path: item.path, media_type: type };
-    if (type === "movie") { entry.title = item.title; entry.year = item.year; }
-    else { entry.show = item.show; entry.season = item.season; entry.episode = item.episode; entry.title = item.title; }
-    return entry;
-  });
-
-  try {
-    const r = await fetch(`${API}/transcode/batch`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ items })
+  function resetQuery(list, debounce=false) {
+    list.queryVersion = (list.queryVersion || 0) + 1;
+    clearTimeout(list.timer);
+    list.timer = null;
+    list.inflight?.abort();
+    Object.assign(list,{inflight:null, refreshPending:false, forcePending:false, page:0, total:0, items:[], hasMore:false});
+    clearSelection(list);
+    renderList(list);
+    list.state.textContent = "Loading…";
+    list.root.querySelector(".media-stats").textContent = "";
+    const [col,dir] = list.sort.value.split(":");
+    list.root.querySelectorAll("[data-sort]").forEach(b => {
+      const current = b.dataset.sort === col;
+      b.querySelector("svg")?.remove();
+      if (current) {
+        b.insertAdjacentHTML("beforeend",icon(dir === "asc" ? "up" : "down"));
+        b.parentElement.setAttribute("aria-sort",dir === "asc" ? "ascending" : "descending");
+      } else b.parentElement.removeAttribute("aria-sort");
     });
-    const result = await r.json();
-    if (r.ok) {
-      if (type === "movie") loadMovies(false); else loadTV(false);
+    const count = Number(list.status.value !== "all") + Number(list.sort.value !== "mtime:desc");
+    list.root.querySelector(".filter-toggle span").textContent = count || "";
+    list.root.querySelector(".reset-filters").hidden = !count && !list.search.value;
+    if (debounce) list.timer = setTimeout(() => { list.timer = null; fetchPage(list); },250);
+    else fetchPage(list);
+  }
+
+  function _wireSentinel(list) {
+    list.sentinel = list.root.querySelector(".paging-sentinel");
+    list.observer = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting) && !list.root.hidden && !list.inflight) fetchPage(list,{append:true});
+    },{rootMargin:"400px"});
+    list.observer.observe(list.sentinel);
+  }
+
+  function initLibrary(list) {
+    const {root,type} = list;
+    const key = `transcodarr_${type}_view`;
+    let saved;
+    try { saved = localStorage.getItem(key); } catch {}
+    setLayout(list,saved || (innerWidth < 768 ? "tile" : "table"));
+    _wireSentinel(list);
+    list.search.oninput = () => resetQuery(list,true);
+    list.status.onchange = list.sort.onchange = () => resetQuery(list);
+    list.refresh.onclick = () => fetchPage(list,{force:true});
+    root.querySelector(".filter-toggle").onclick = e => {
+      const expanded = root.classList.toggle("filters-open");
+      e.currentTarget.setAttribute("aria-expanded",String(expanded));
+      if (expanded) list.status.focus();
+    };
+    root.querySelector(".reset-filters").onclick = () => {
+      list.search.value = "";
+      list.status.value = "all";
+      list.sort.value = "mtime:desc";
+      list.search.focus();
+      resetQuery(list);
+    };
+    root.querySelectorAll("[data-sort]").forEach(b => b.onclick = () => {
+      const field = b.dataset.sort;
+      list.sort.value = field + (list.sort.value === field + ":asc" ? ":desc" : ":asc");
+      resetQuery(list);
+    });
+    root.querySelectorAll(".view-toggle").forEach(b => b.onclick = () => {
+      setLayout(list,b.dataset.view);
+      try { localStorage.setItem(key,list.mode); } catch {}
+    });
+    root.querySelector(".select-all").onchange = e => {
+      if (!e.target.checked) { clearSelection(list); updateSelection(list); }
+      else selectPaths(list,list.items.map(item => item.path),true);
+    };
+    root.querySelector(".select-matching").onclick = () => {
+      clearSelection(list);
+      list.all = true;
+      updateSelection(list);
+    };
+    root.querySelector(".clear-selection").onclick = () => {
+      clearSelection(list);
+      updateSelection(list);
+    };
+    root.querySelector(".enrich-all").onclick = handleEnrichAll;
+    root.addEventListener("error", e => { if (e.target.matches(".poster img")) e.target.remove(); },true);
+    root.addEventListener("click", e => {
+      const row = e.target.closest("[data-row-key]");
+      if (row && e.target.matches(".row-select")) {
+        const idx = list.items.indexOf(row.mediaItem);
+        const prev = list.items.findIndex(item => item.path === list.anchor);
+        const range = e.shiftKey && prev >= 0 ? list.items.slice(Math.min(idx,prev),Math.max(idx,prev)+1) : [row.mediaItem];
+        list.anchor = row.mediaItem.path;
+        selectPaths(list,range.map(item => item.path),e.target.checked);
+      }
+      const button = e.target.closest("button[data-action]");
+      if (!button) return;
+      const action = button.dataset.action;
+      if (!row) { handleBulk(list,action,button); return; }
+      const handlers = {details:showMediaModal, enrich:handleEnrichClick, transcode:handleTranscodeClick,
+        stop:handleStopClick, ignore:handleIgnoreClick, subs:showSubtitleSearchModal, "delete-subs":handleDeleteSubsClick};
+      handlers[action](row.mediaItem,type,button);
+    });
+    resetQuery(list);
+  }
+
+
+  function showToast(result) {
+    $(".subs-toast")?.remove();
+    const toast = document.createElement("div");
+    const busy = result.searching || result.deleting || result._searching;
+    let message = result.error || result._custom || result._custom_searching;
+    let state = result.error ? "error" : busy ? "searching" : "success";
+    if (!message) {
+      if (result.searching) message = "Searching for subtitles…";
+      else if (result.deleting) message = "Deleting subtitles…";
+      else if (result.deleted !== undefined && result.count) message = `Deleted ${result.count} subtitle(s)`;
+      else if (result.saved?.length) message = `Saved ${result.saved.length} subtitle(s)`;
+      else {
+        state = "warning";
+        message = result.found ? `Found ${result.found} subtitles but none matched` : "No subtitles found";
+      }
+    }
+    toast.className = "subs-toast " + state;
+    toast.setAttribute("role",result.error ? "alert" : "status");
+    toast.innerHTML = icon(busy ? "refresh" : state === "success" ? "check" : "warning");
+    toast.append(maskCredentials(message));
+    ($("dialog:modal:not(.sidebar)") || document.body).append(toast);
+    if (!busy) setTimeout(() => toast.remove(), 4500);
+  }
+
+  async function writeMedia(path, payload, method="POST") {
+    const response = await fetch(API + path, {
+      method, headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)
+    });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || "Media request failed");
+    return result;
+  }
+
+  async function handleBulk(list, action, opener) {
+    const {type,all,excluded} = list;
+    const target = {media_type:type, filter:{q:list.search.value.trim(),status:list.status.value}};
+    const label = {transcode:"Transcode", ignore:"Ignore", delete:"Delete", enrich:"Get metadata"}[action];
+    const byFilter = all && !excluded.size && action !== "enrich";
+    const selection = new Set(all ? excluded : list.selected);
+    const version = list.queryVersion;
+    list.busy = true;
+    updateSelection(list);
+    try {
+      let items = list.items;
+      // Only the unmodified all-matching selection can use a by-filter write.
+      // Resolve exclusions and metadata against the full query before confirming.
+      if (all && !byFilter) {
+        const response = await fetch(mediaUrl(list,1,0,false),{cache:"no-store"});
+        if (!response.ok) throw Error("Could not load matching items.");
+        items = (await response.json()).items;
+        if (version !== list.queryVersion) return;
+      }
+      const rows = items.filter(i => selection.has(i.path) !== all && eligibleFor(action,i));
+      if (!byFilter && !rows.length) throw Error("No eligible items selected.");
+      const count = byFilter ? list.total : rows.length;
+      const scope = byFilter ? `All ${count} matches in ${type === "movie" ? "Movies" : "TV Shows"}. ` : `${count} eligible ${count === 1 ? "item" : "items"} selected. `;
+      const description = {
+        transcode:"Queue pending and ready items on one manual worker. Ignored files are skipped.",
+        delete:"Delete ready output files and their companions, including subtitles and posters. Source files are kept.",
+        ignore:"Skip pending items during automatic processing.",
+        enrich:"Refresh metadata and posters for the selected files. Ignored files are skipped."
+      }[action];
+      if (!await confirmAction(label,scope + description,label,action === "delete",
+          action === "delete" && !byFilter ? rows : [])) return;
+
+      let failures = 0;
+      let affected = 0;
+      if (byFilter) {
+        const paths = {transcode:"/transcode/batch-by-filter", ignore:"/media/ignore-by-filter", delete:"/media/output-by-filter"};
+        const result = await writeMedia(paths[action], target);
+        affected = result.affected ?? result.batch_size;
+        failures = result.errors?.length || 0;
+      } else if (action === "transcode") {
+        const items = rows.map(({path,title,year,show,season,episode}) =>
+          ({file_path:path,media_type:type,title,year,show,season,episode}));
+        affected = (await writeMedia("/transcode/batch",{items})).batch_size;
+      } else if (action === "delete") {
+        const result = await writeMedia("/media/output",{paths:rows.map(i => i.path)},"DELETE");
+        affected = result.count;
+        failures = result.errors?.length || 0;
+      } else {
+        for (const item of rows) {
+          showToast({_searching:true,_custom_searching:`${label} · ${affected+failures} of ${rows.length}`});
+          try {
+            if (action === "ignore") await writeMedia("/media/ignore",{file_path:item.path,action:"add"});
+            else await writeMedia("/media/enrich",{path:item.path,force:true});
+            affected++;
+          } catch { failures++; }
+        }
+      }
+      showToast(failures ? {error:`${affected} succeeded, ${failures} failed`} : {_custom:`${label} · ${affected} ${affected === 1 ? "item" : "items"}`});
+      if (version === list.queryVersion) clearSelection(list);
+      fetchPage(list,{force:action === "delete"});
       updateWorkerStatus();
-    } else {
-      alert(`Failed to queue batch: ${result.error || "Unknown error"}`);
-    }
-  } catch (e) {
-    alert(`Error: ${e.message}`);
-  }
-}
-
-async function handleBulkIgnore(type) {
-  const store = type === "movie" ? movieStore : tvStore;
-  const flt = type === "movie" ? movieFilter : tvFilter;
-
-  if (store.selectAllMatching) {
-    if (!confirm(`Ignore ALL ${store.totalCount} matching pending items?`)) return;
-    try {
-      const r = await fetch(`${API}/media/ignore-by-filter`, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ media_type: type, filter: { q: flt.text, status: flt.status } }),
-      });
-      const result = await r.json();
-      if (r.ok) {
-        store.selectAllMatching = false;
-        if (type === "movie") loadMovies(false); else loadTV(false);
-      } else { alert(`Failed: ${result.error || "Unknown error"}`); }
-    } catch (e) { alert(`Error: ${e.message}`); }
-    return;
-  }
-
-  const sel = type === "movie" ? movieSelection : tvSelection;
-  const displayed = type === "movie" ? displayedMovies : displayedTV;
-  const eligible = displayed.filter(d => sel.has(d.path) && d.status === "pending" && !d.ignored);
-
-  if (eligible.length === 0) { alert("No eligible items selected."); return; }
-  if (!confirm(`Ignore ${eligible.length} item(s)? They will be skipped by auto-transcode.`)) return;
-
-  try {
-    await Promise.all(eligible.map(item =>
-      fetch(`${API}/media/ignore`, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ file_path: item.path, action: "add" })
-      })
-    ));
-    if (type === "movie") loadMovies(false); else loadTV(false);
-  } catch (e) {
-    alert(`Error: ${e.message}`);
-  }
-}
-
-async function handleBulkDelete(type) {
-  const store = type === "movie" ? movieStore : tvStore;
-  const flt = type === "movie" ? movieFilter : tvFilter;
-
-  if (store.selectAllMatching) {
-    if (!confirm(`Delete output files for ALL ${store.totalCount} matching ready items?\n\nCompanion files (.nfo, .srt, etc) will also be deleted. Source files are NOT affected.`)) return;
-    try {
-      const r = await fetch(`${API}/media/output-by-filter`, {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ media_type: type, filter: { q: flt.text, status: flt.status } }),
-      });
-      const result = await r.json();
-      if (r.ok) {
-        store.selectAllMatching = false;
-        if (type === "movie") loadMovies(true); else loadTV(true);
-      } else { alert(`Failed: ${result.error || "Unknown error"}`); }
-    } catch (e) { alert(`Error: ${e.message}`); }
-    return;
-  }
-
-  const sel = type === "movie" ? movieSelection : tvSelection;
-  const displayed = type === "movie" ? displayedMovies : displayedTV;
-  const eligible = displayed.filter(d => sel.has(d.path) && d.status === "ready");
-
-  if (eligible.length === 0) { alert("No eligible ready items selected."); return; }
-  showDeleteConfirmModal(eligible, type);
-}
-
-function showDeleteConfirmModal(items, type) {
-  const modal = document.createElement("div");
-  modal.className = "modal-overlay";
-  modal.innerHTML = `
-    <div class="modal-content delete-confirm-modal">
-      <h3>Delete Output Files</h3>
-      <p class="modal-hint">This will delete <strong>${items.length}</strong> output file(s) and their companion files (.nfo, .srt, etc). Source files are not affected.</p>
-      <ul class="delete-list">
-        ${items.map(d => `<li>${escapeHtml(d.title || d.show || "Unknown")}<span class="delete-path">${escapeHtml(d.path)}</span></li>`).join("")}
-      </ul>
-      <div class="modal-actions">
-        <button class="btn btn-ghost modal-cancel">Cancel</button>
-        <button class="btn btn-danger modal-confirm">Delete ${items.length} file(s)</button>
-      </div>
-    </div>
-  `;
-
-  document.body.appendChild(modal);
-
-  modal.querySelector(".modal-cancel").addEventListener("click", () => modal.remove());
-  modal.querySelector(".modal-confirm").addEventListener("click", async () => {
-    const confirmBtn = modal.querySelector(".modal-confirm");
-    confirmBtn.disabled = true;
-    confirmBtn.textContent = "Deleting...";
-
-    try {
-      const r = await fetch(API + "/media/output", {
-        method: "DELETE",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ paths: items.map(d => d.path) })
-      });
-      const result = await r.json();
-      if (r.ok) {
-        // Clear selection for deleted items
-        const sel = type === "movie" ? movieSelection : tvSelection;
-        items.forEach(d => sel.delete(d.path));
-        modal.remove();
-        // Force refresh
-        if (type === "movie") loadMovies(true);
-        else loadTV(true);
-      } else {
-        alert("Delete failed: " + (result.error || "Unknown error"));
-        confirmBtn.disabled = false;
-        confirmBtn.textContent = "Delete " + items.length + " file(s)";
+    } catch (e) { showToast({error:e.message}); }
+    finally {
+      list.busy = false;
+      updateSelection(list);
+      if (document.activeElement === document.body && !list.root.hidden) {
+        const target = opener.offsetWidth && !opener.disabled ? opener : list.root.querySelector(".select-all");
+        target.focus({preventScroll:true});
       }
-    } catch (e) {
-      alert("Delete failed: " + e.message);
-      confirmBtn.disabled = false;
-      confirmBtn.textContent = "Delete " + items.length + " file(s)";
     }
-  });
+  }
 
-  modal.addEventListener("click", (e) => { if (e.target === modal) modal.remove(); });
-  const handleEscape = (e) => {
-    if (e.key === "Escape") { modal.remove(); document.removeEventListener("keydown", handleEscape); }
-  };
-  document.addEventListener("keydown", handleEscape);
-}
+  async function handleEnrichAll() {
+    if (!await confirmAction("Enrich both libraries?",
+      "Refresh metadata for every movie and TV output, including files outside the current filters. Existing NFO files will be rewritten.","Enrich all")) return;
+    const buttons = $$(".enrich-all");
+    buttons.forEach(b => b.disabled = true);
+    try {
+      await writeMedia("/media/enrich-all",{force:true});
+      while (true) {
+        await new Promise(resolve => setTimeout(resolve,2000));
+        const response = await fetch(API + "/media/enrich-status",{cache:"no-store"});
+        if (!response.ok) throw Error("Could not read metadata progress.");
+        const status = await response.json();
+        if (!status.running) {
+          showToast({_custom:`Metadata refreshed · ${status.nfo_written} NFOs, ${status.posters_downloaded} posters`});
+          lists.forEach(list => fetchPage(list));
+          break;
+        }
+        buttons.forEach(b => b.textContent = `${status.processed}/${status.total}`);
+      }
+    } catch (e) { showToast({error:e.message}); }
+    finally {
+      buttons.forEach(b => { b.disabled = false; b.innerHTML = icon("metadata") + "Enrich all"; });
+    }
+  }
 
-async function handleBulkEnrich(type) {
-  const sel = type === "movie" ? movieSelection : tvSelection;
-  const displayed = type === "movie" ? displayedMovies : displayedTV;
-  const eligible = displayed.filter(d => sel.has(d.path) && !d.ignored);
 
-  if (eligible.length === 0) { alert("No eligible items selected."); return; }
-  if (!confirm(`Fetch metadata for ${eligible.length} item(s)?`)) return;
+  async function handleEnrichClick(item, type, btn) {
+    const origText = btn.innerHTML;
+    if (btn) { btn.textContent = "..."; btn.disabled = true; }
 
-  let done = 0, nfos = 0, posters = 0;
-  showSubsToast({ _searching: true, _custom_searching: `Enriching 0/${eligible.length}...` });
-
-  for (const item of eligible) {
     try {
       const r = await fetch(`${API}/media/enrich`, {
         method: "POST",
@@ -1504,449 +728,383 @@ async function handleBulkEnrich(type) {
         body: JSON.stringify({ path: item.path, force: true })
       });
       const result = await r.json();
-      if (result.nfo_written) nfos++;
-      if (result.poster_downloaded) posters++;
-    } catch (e) { /* continue */ }
-    done++;
-    const existing = document.querySelector(".subs-toast");
-    if (existing) existing.innerHTML = `<span class="toast-icon spin">&#9881;</span> Enriching ${done}/${eligible.length}...`;
+      if (r.ok) {
+        const parts = [];
+        if (result.nfo_written) parts.push("NFO");
+        if (result.poster_downloaded) parts.push("Poster");
+        const msg = parts.length > 0 ? parts.join(" + ") + " saved" : "No new metadata found";
+        showToast({ _custom: msg });
+      } else {
+        showToast({ error: result.error || "Enrichment failed" });
+      }
+    } catch (e) {
+      showToast({ error: e.message });
+    } finally {
+      if (btn) { btn.innerHTML = origText; btn.disabled = false; }
+    }
   }
 
-  showSubsToast({ _custom: `Done: ${nfos} NFOs, ${posters} posters` });
-  if (type === "movie") loadMovies(false); else loadTV(false);
-}
-
-async function handleEnrichAll() {
-  const enrichBtn = event ? event.target : null;
-  if (enrichBtn) { enrichBtn.disabled = true; enrichBtn.textContent = "Starting..."; }
-
-  try {
-    const r = await fetch(`${API}/media/enrich-all`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ force: true }),
-    });
-    const result = await r.json();
-    if (!r.ok) {
-      alert(result.error || "Failed to start enrichment");
-      if (enrichBtn) { enrichBtn.disabled = false; enrichBtn.textContent = "Enrich All"; }
+  async function handleTranscodeClick(item, type) {
+    if ((workerStatus.manual_workers || 0) <= 0) {
+      showToast({error:workerStatus.manual_workers == null ? "Worker status unavailable." : "Enable manual workers in General settings to transcode files."});
+      return;
+    }
+    if (!workerStatus.can_accept) {
+      showToast({error:"All manual workers are busy. Please wait."});
       return;
     }
 
-    // Poll progress
-    const pollInterval = setInterval(async () => {
-      try {
-        const sr = await fetch(`${API}/media/enrich-status`);
-        const status = await sr.json();
-
-        if (enrichBtn) {
-          enrichBtn.textContent = `${status.processed}/${status.total} (${status.nfo_written} NFOs)`;
-        }
-
-        if (!status.running) {
-          clearInterval(pollInterval);
-          if (enrichBtn) { enrichBtn.disabled = false; enrichBtn.textContent = "Enrich All"; }
-          showSubsToast({ _custom: `Enrichment complete: ${status.nfo_written} NFOs, ${status.posters_downloaded} posters` });
-          loadMovies(false);
-          loadTV(false);
-        }
-      } catch (e) {
-        clearInterval(pollInterval);
-        if (enrichBtn) { enrichBtn.disabled = false; enrichBtn.textContent = "Enrich All"; }
-      }
-    }, 2000);
-  } catch (e) {
-    alert("Error: " + e.message);
-    if (enrichBtn) { enrichBtn.disabled = false; enrichBtn.textContent = "Enrich All"; }
-  }
-}
-
-// ----- Pagination engine (Phase 2: server-side filter/sort + infinite scroll) -----
-const movieStore = { page: 0, pageSize: 50, totalCount: 0, hasMore: false, inflight: null, selectAllMatching: false, didReset: false };
-const tvStore    = { page: 0, pageSize: 50, totalCount: 0, hasMore: false, inflight: null, selectAllMatching: false, didReset: false };
-
-function _storeFor(type) { return type === "movie" ? movieStore : tvStore; }
-function _filterFor(type) { return type === "movie" ? movieFilter : tvFilter; }
-function _sortFor(type)   { return type === "movie" ? movieSort   : tvSort; }
-
-async function fetchPage(type, { reset = false, force = false } = {}) {
-  const store = _storeFor(type);
-  const f = _filterFor(type);
-  const s = _sortFor(type);
-  if (store.inflight) try { store.inflight.abort(); } catch {}
-
-  if (reset) {
-    store.page = 1;
-    store.didReset = true;
-    currentMediaItems[type === "movie" ? "movies" : "tv"] = [];
-    if (type === "movie") movieSelection.clear();
-    else tvSelection.clear();
-    store.selectAllMatching = false;
-    _updateSelectAllBanner(type);
-  } else {
-    if (!store.hasMore) return;
-    store.page = (store.page || 0) + 1;
-  }
-
-  const params = new URLSearchParams({
-    page: String(store.page),
-    page_size: String(store.pageSize),
-    status: f.status || "all",
-    sort: s.col || "mtime",
-    sort_order: s.dir || "desc",
-  });
-  if (f.text) params.set("q", f.text);
-  if (force) params.set("refresh", "1");
-
-  const url = `${API}/media/${type === "movie" ? "movies" : "tv"}?${params.toString()}`;
-  const ctrl = new AbortController();
-  store.inflight = ctrl;
-  const skelTarget = type === "movie" ? "#movies-body" : "#tv-body";
-  if (reset) {
-    const body = $(skelTarget);
-    if (body) body.innerHTML = type === "movie" ? moviesSkeleton() : tvSkeleton();
-  }
-
-  try {
-    const r = await fetch(url, { headers: { Accept: "application/json" }, cache: "no-store", signal: ctrl.signal });
-    if (!r.ok) return;
-    const data = await r.json();
-    if (ctrl !== store.inflight) return; // a newer fetch superseded us
-    const items = Array.isArray(data.items) ? data.items : [];
-
-    // Append (or set on reset)
-    const arrKey = type === "movie" ? "movies" : "tv";
-    if (reset) currentMediaItems[arrKey] = items;
-    else {
-      // Dedup against existing loaded keys
-      const existing = new Set(currentMediaItems[arrKey].map(x => x.path));
-      for (const it of items) if (!existing.has(it.path)) currentMediaItems[arrKey].push(it);
-    }
-
-    store.totalCount = data.total_count || 0;
-    store.hasMore = data.has_more === true;
+    const data = {
+      file_path: item.path,
+      media_type: type,
+    };
 
     if (type === "movie") {
-      moviesScanning = data.scanning === true;
-      renderMoviesTable(currentMediaItems.movies);
+      data.title = item.title;
+      data.year = item.year;
     } else {
-      tvScanning = data.scanning === true;
-      renderTVTable(currentMediaItems.tv);
+      data.show = item.show;
+      data.season = item.season;
+      data.episode = item.episode;
+      data.title = item.title;
     }
-    _updateSelectAllBanner(type);
-  } catch (e) {
-    if (e.name !== "AbortError") console.error(`[fetchPage/${type}]`, e);
-  } finally {
-    if (ctrl === store.inflight) store.inflight = null;
-  }
-}
 
-async function loadMovies(forceRefresh = false){
-  return fetchPage("movie", { reset: true, force: !!forceRefresh });
-}
+    try {
+      const r = await fetch(`${API}/transcode/manual`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(data)
+      });
+      const result = await r.json();
 
-function _tvRowSig(e) {
-  return JSON.stringify([
-    e.status, e.progress, e.ignored, e.mtime_fmt, e.size_gb, e.elapsed_fmt,
-    e.reencode_progress, e.show, e.title, e.season, e.episode,
-    JSON.stringify(e.episodes || null), e.resolution, e.runtime_min, e.vcodec,
-    e.poster, tvSelection.has(e.path),
-  ]);
-}
-
-function _buildTVRowHtml(e) {
-  let epLabel = "-";
-  if (e.season != null && e.episode != null) {
-    const s = String(e.season).padStart(2, "0");
-    if (e.episodes && e.episodes.length > 1) {
-      const first = String(e.episodes[0]).padStart(2, "0");
-      const last = String(e.episodes[e.episodes.length - 1]).padStart(2, "0");
-      epLabel = `S${s}E${first}-E${last}`;
-    } else {
-      epLabel = `S${s}E${String(e.episode).padStart(2, "0")}`;
-    }
-  }
-  const runtime = e.runtime_min ? `${e.runtime_min} min` : "";
-  const codec = e.vcodec || "";
-  const meta = [runtime, codec].filter(Boolean).join(" · ");
-  const rowClass = e.status === "processing" ? "processing-row" : e.status === "queued" ? "queued-row" : e.status === "pending" ? "pending-row" : "";
-  const ignoredClass = e.ignored ? " ignored-row" : "";
-  const changed = e.status === "processing" ? (e.elapsed_fmt || "...") : (e.mtime_fmt || "-");
-  const checked = tvSelection.has(e.path) ? "checked" : "";
-  const key = encodeURIComponent(e.path);
-  return `
-    <tr class="${rowClass}${ignoredClass}" data-row-key="${key}">
-      <td class="select-cell"><input type="checkbox" class="row-select" data-type="tv" ${checked}></td>
-      <td class="poster-cell">${posterHtml(e.poster)}</td>
-      <td>
-        <div class="title-cell">
-          <span class="title-main title-clickable" data-type="tv">${e.show || "-"}</span>
-          ${meta ? `<span class="title-meta">${meta}</span>` : ""}
-        </div>
-      </td>
-      <td>${epLabel}</td>
-      <td>${fmtRes(e.resolution)}</td>
-      <td>${e.size_gb != null ? `${e.size_gb.toFixed(2)} GB` : "-"}</td>
-      <td class="changed-cell">${changed}</td>
-      <td>${statusHtml(e.status, e.progress, e.ignored, e.reencode_progress)}</td>
-      <td class="action-cell">${actionHtml(e, "tv", "")}</td>
-    </tr>
-  `;
-}
-
-function _wireTVRow(tr, item) {
-  const path = item.path;
-  const cb = tr.querySelector(".row-select");
-  if (cb) {
-    cb.addEventListener("click", (e) => {
-      const idx = displayedTV.findIndex(d => d.path === path);
-      if (idx === -1) return;
-      if (e.shiftKey && lastCheckedIdx.tv !== null) {
-        const start = Math.min(lastCheckedIdx.tv, idx);
-        const end = Math.max(lastCheckedIdx.tv, idx);
-        for (let i = start; i <= end; i++) {
-          const it = displayedTV[i];
-          if (!it) continue;
-          if (cb.checked) tvSelection.add(it.path);
-          else tvSelection.delete(it.path);
-        }
+      if (r.ok) {
+        // Refresh tables to show processing status
+        fetchPage(lists.find(list => list.type === type));
+        updateWorkerStatus();
       } else {
-        if (cb.checked) tvSelection.add(path);
-        else tvSelection.delete(path);
+        showToast({error:`Failed to queue: ${result.error || "Unknown error"}`});
       }
-      lastCheckedIdx.tv = idx;
-      renderTVTable(currentMediaItems.tv);
-    });
+    } catch (e) {
+      showToast({error:`Failed to queue: ${e.message}`});
+    }
   }
-  const titleEl = tr.querySelector(".title-clickable");
-  if (titleEl) {
-    titleEl.addEventListener("click", () => {
-      const live = currentMediaItems.tv.find(m => m.path === path) || item;
-      showMediaModal(live, "tv");
-    });
-  }
-  const handlers = [
-    [".btn-stop", handleStopClick],
-    [".btn-transcode", handleTranscodeClick],
-    [".btn-ignore", handleIgnoreClick],
-    [".btn-subs", showSubtitleSearchModal],
-    [".btn-delete-subs", handleDeleteSubsClick],
-    [".btn-enrich", handleEnrichClick],
-  ];
-  for (const [sel, fn] of handlers) {
-    tr.querySelectorAll(sel).forEach(el => {
-      el.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const live = currentMediaItems.tv.find(m => m.path === path) || item;
-        fn(live, "tv");
+
+  async function handleStopClick(item, type) {
+    const title = type === "tv" ? [item.show,episodeLabel(item)].filter(Boolean).join(" ") : item.title;
+    if (!await confirmAction("Stop job?",
+      `Stop processing ${title || item.path}? If this job belongs to a batch, the rest of that batch will also stop.`,
+      "Stop job",true)) return;
+    try {
+      const r = await fetch(`${API}/transcode/stop`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ file_path: item.source_path || item.path })
       });
-    });
+      const result = await r.json();
+      if (r.ok) {
+        fetchPage(lists.find(list => list.type === type));
+        updateWorkerStatus();
+      } else {
+        showToast({error:`Failed to stop: ${result.error || "Unknown error"}`});
+      }
+    } catch (e) {
+      showToast({error:`Failed to stop: ${e.message}`});
+    }
   }
-}
 
-function _tvTileSig(e) { return _tvRowSig(e); }
+  async function handleIgnoreClick(item, type) {
+    try {
+      const r = await fetch(`${API}/media/ignore`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          file_path: item.path,
+          action: "toggle"
+        })
+      });
+      const result = await r.json();
 
-function _buildTVTileHtml(e) {
-  const rowClass = e.status === "processing" ? "processing-row" : e.status === "queued" ? "queued-row" : e.status === "pending" ? "pending-row" : "";
-  const ignoredClass = e.ignored ? " ignored-row" : "";
-  const checked = tvSelection.has(e.path) ? "checked" : "";
-  const key = encodeURIComponent(e.path);
+      if (r.ok) {
+        // Refresh tables to show updated ignore status
+        fetchPage(lists.find(list => list.type === type));
+      } else {
+        showToast({error:`Failed to toggle ignore: ${result.error || "Unknown error"}`});
+      }
+    } catch (e) {
+      showToast({error:`Failed to toggle ignore: ${e.message}`});
+    }
+  }
 
-  let epLabel = "";
-  if (e.season != null && e.episode != null) {
-    const s = String(e.season).padStart(2, "0");
-    if (e.episodes && e.episodes.length > 1) {
-      const first = String(e.episodes[0]).padStart(2, "0");
-      const last = String(e.episodes[e.episodes.length - 1]).padStart(2, "0");
-      epLabel = `S${s}E${first}-E${last}`;
+  // ----- Manual Subtitle Search -----
+  function showSubtitleSearchModal(item, type) {
+    // Pre-fill values based on item type
+    let defaultQuery = "";
+    let defaultSeason = "";
+    let defaultEpisodes = "";
+
+    if (type === "movie") {
+      defaultQuery = item.title || "";
+      if (item.year) defaultQuery += ` ${item.year}`;
     } else {
-      epLabel = `S${s}E${String(e.episode).padStart(2, "0")}`;
+      defaultQuery = item.show || "";
+      defaultSeason = item.season != null ? String(item.season) : "";
+      if (item.episodes && item.episodes.length > 0) {
+        defaultEpisodes = item.episodes.join(", ");
+      } else if (item.episode != null) {
+        defaultEpisodes = String(item.episode);
+      }
+    }
+
+    const modal = document.createElement("dialog");
+    modal.className = "modal-overlay";
+    modal.innerHTML = `
+      <div class="modal-content subs-search-modal">
+        <h3>Manual Subtitle Search</h3>
+        <p class="modal-hint">Override search parameters for: <strong>${escapeHtml((type === "movie" ? item.title : item.show) || "Unknown")}</strong></p>
+        <div class="modal-field">
+          <label for="subs-query">Search Query</label>
+          <input type="text" id="subs-query" value="${escapeHtml(defaultQuery)}" placeholder="Movie or show title" autocomplete="off">
+        </div>
+        <div class="modal-field-row">
+          <div class="modal-field">
+            <label for="subs-season">Season <span class="field-optional">(optional)</span></label>
+            <input type="number" id="subs-season" value="${escapeHtml(defaultSeason)}" placeholder="e.g. 4" min="1" autocomplete="off">
+          </div>
+          <div class="modal-field">
+            <label for="subs-episodes">Episodes <span class="field-optional">(optional)</span></label>
+            <input type="text" id="subs-episodes" value="${escapeHtml(defaultEpisodes)}" placeholder="e.g. 28, 29, 30" autocomplete="off">
+          </div>
+        </div>
+        <div class="modal-field">
+          <label>Max Results</label>
+          <div class="toggle-group" id="subs-max-results" role="group" aria-label="Max results">
+            <button type="button" class="toggle-btn" data-value="1">1</button>
+            <button type="button" class="toggle-btn active" data-value="3">3</button>
+            <button type="button" class="toggle-btn" data-value="5">5</button>
+            <button type="button" class="toggle-btn" data-value="8">8</button>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost modal-cancel">Cancel</button>
+          <button class="btn btn-primary modal-confirm">Search</button>
+        </div>
+      </div>
+    `;
+
+    showDialog(modal);
+
+    const queryInput = modal.querySelector("#subs-query");
+    const seasonInput = modal.querySelector("#subs-season");
+    const episodesInput = modal.querySelector("#subs-episodes");
+    const confirmBtn = modal.querySelector(".modal-confirm");
+    const toggleGroup = modal.querySelector("#subs-max-results");
+    let maxResults = 3;
+
+    // Toggle group handlers
+    toggleGroup.querySelectorAll(".toggle-btn").forEach(btn => {
+      btn.setAttribute("aria-pressed",String(btn.classList.contains("active")));
+      btn.addEventListener("click", () => {
+        toggleGroup.querySelectorAll(".toggle-btn").forEach(b => {
+          b.classList.toggle("active", b === btn);
+          b.setAttribute("aria-pressed",String(b === btn));
+        });
+        maxResults = parseInt(btn.dataset.value, 10);
+      });
+    });
+
+    modal.querySelector(".modal-cancel").addEventListener("click", () => modal.close());
+
+    confirmBtn.addEventListener("click", () => {
+      const query = queryInput.value.trim();
+      if (!query) {
+        showToast({error:"Search query is required"});
+        return;
+      }
+
+      // Close modal immediately
+      modal.close();
+
+      // Show searching toast and run search
+      showToast({ searching: true });
+      submitSubtitleSearch(item, query, seasonInput.value, episodesInput.value, maxResults);
+    });
+
+    queryInput.focus();
+    queryInput.select();
+  }
+
+  function submitSubtitleSearch(item, query, seasonStr, episodesStr, maxResults) {
+    const data = {
+      file_path: item.path,
+      search_query: query,
+      max_downloads: maxResults || 3
+    };
+
+    // Parse season (optional)
+    const season = parseInt(seasonStr, 10);
+    if (!isNaN(season) && season > 0) {
+      data.season = season;
+    }
+
+    // Parse episodes (optional, comma-separated)
+    if (episodesStr && episodesStr.trim()) {
+      const episodes = episodesStr.split(/[,\s]+/)
+        .map(s => parseInt(s.trim(), 10))
+        .filter(n => !isNaN(n) && n > 0);
+      if (episodes.length > 0) {
+        data.episodes = episodes;
+      }
+    }
+
+    fetch(`${API}/subtitles/search`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(data)
+    })
+      .then(r => r.json().then(result => ({ ok: r.ok, result })))
+      .then(({ ok, result }) => {
+        if (!ok) {
+          showToast({ error: result.error || "Unknown error" });
+        } else {
+          showToast(result);
+        }
+      })
+      .catch(e => {
+        showToast({ error: e.message });
+      });
+  }
+
+  async function handleDeleteSubsClick(item, type) {
+    if (!await confirmAction("Delete subtitles?", "Delete all subtitle files for this media?", "Delete", true)) return;
+
+    showToast({ deleting: true });
+
+    try {
+      const r = await fetch(`${API}/subtitles`, {
+        method: "DELETE",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ file_path: item.path })
+      });
+      const result = await r.json();
+
+      if (!r.ok) {
+        showToast({ error: result.error || "Failed to delete" });
+      } else {
+        showToast(result);
+      }
+    } catch (e) {
+      showToast({ error: e.message });
     }
   }
 
-  let statusPill = "";
-  if (e.status === "processing") statusPill = `<span class="tile-status-pill" style="background:rgba(90,169,255,.85)">${Math.round(e.progress || 0)}%</span>`;
-  else if (e.status === "queued") statusPill = `<span class="tile-status-pill" style="background:rgba(139,92,246,.85)">Queued</span>`;
-  else if (e.status === "pending") statusPill = `<span class="tile-status-pill" style="background:rgba(245,158,11,.85)">Pending</span>`;
-  else if (e.status === "re-encoding") statusPill = `<span class="tile-status-pill" style="background:rgba(90,169,255,.85)">Re-enc ${Math.round(e.reencode_progress || 0)}%</span>`;
-  else if (e.ignored) statusPill = `<span class="tile-status-pill" style="background:rgba(120,120,120,.85)">Ignored</span>`;
+  function showMediaModal(item, type) {
+    const modal = $("#media-modal");
+    const posterImg = $("#modal-poster-img");
+    posterImg.onerror = () => posterImg.style.display = "none";
 
-  let progressOverlay = "";
-  if (e.status === "processing") {
-    const pct = Math.round(e.progress || 0);
-    progressOverlay = `<div class="tile-progress-overlay"><div class="tile-progress-bar"><div style="width:${pct}%"></div></div><div class="tile-progress-text"><span>${pct}%</span><span>${e.elapsed_fmt || ""}</span></div></div>`;
-  } else if (e.status === "re-encoding") {
-    const pct = Math.round(e.reencode_progress || 0);
-    progressOverlay = `<div class="tile-progress-overlay"><div class="tile-progress-bar"><div style="width:${pct}%"></div></div><div class="tile-progress-text"><span>Re-encode ${pct}%</span><span>${e.reencode_elapsed_fmt || ""}</span></div></div>`;
+    // Set poster
+    if (item.poster) {
+      posterImg.src = item.poster;
+      posterImg.style.display = "block";
+    } else {
+      posterImg.style.display = "none";
+    }
+
+    // Set title
+    if (type === "movie") {
+      $("#modal-title").textContent = item.title || "Unknown";
+      $("#modal-subtitle").textContent = item.year ? `(${item.year})` : "";
+    } else {
+      const ep = episodeLabel(item);
+      // Strip any leading episode codes from title (e.g., "E11 - Title" or "S03E10 - Title")
+      let cleanTitle = (item.title || "").replace(/^[sS]?\d{0,2}[eE]\d{1,3}(?:[eE-]\d{1,3})*\s*[-–—]?\s*/g, "").trim();
+      $("#modal-title").textContent = item.show || "Unknown";
+      $("#modal-subtitle").textContent = [ep,cleanTitle].filter(Boolean).join(" · ");
+    }
+
+    // Reset and hide description section initially
+    const descGroup = $("#modal-description-group");
+    descGroup.style.display = "none";
+    $("#modal-description").textContent = "";
+    $("#modal-genres").textContent = "";
+    $("#modal-rating").textContent = "";
+
+    // Fetch metadata (description, genres, rating) asynchronously
+    fetchMediaMetadata(item, type);
+
+    // File info
+    $("#modal-path").textContent = item.path || "-";
+    $("#modal-path").title = item.path || "";
+    $("#modal-size").textContent = item.size_gb != null ? `${item.size_gb.toFixed(2)} GB` : "-";
+    $("#modal-container").textContent = item.container ? item.container.toUpperCase() : "-";
+    $("#modal-mtime").textContent = item.mtime_fmt || "-";
+
+    // Video info
+    $("#modal-vcodec").textContent = item.vcodec || "-";
+    $("#modal-resolution").textContent = fmtRes(item.resolution);
+    $("#modal-fps").textContent = item.frame_rate ? `${item.frame_rate} fps` : "-";
+    $("#modal-vbitrate").textContent = item.video_bitrate_fmt || item.total_bitrate_fmt || "-";
+
+    // Audio info
+    $("#modal-acodec").textContent = item.acodec || "-";
+    $("#modal-channels").textContent = item.audio_channels_fmt || (item.audio_channels ? `${item.audio_channels} channels` : "-");
+    $("#modal-abitrate").textContent = item.audio_bitrate_fmt || "-";
+
+    // Transcode info (only show if we have data)
+    const transcodeGroup = $("#modal-transcode-group");
+    if (item.processed_at || item.processing_duration) {
+      transcodeGroup.style.display = "block";
+      $("#modal-processed").textContent = item.processed_at_fmt || "-";
+      $("#modal-duration").textContent = item.processing_duration_fmt || "-";
+      $("#modal-source-size").textContent = item.source_size_gb != null ? `${item.source_size_gb.toFixed(2)} GB` : "-";
+      $("#modal-compression").textContent = item.compression_ratio ? `${item.compression_ratio}x` : "-";
+    } else {
+      transcodeGroup.style.display = "none";
+    }
+
+    modal.querySelector(".modal-close").onclick = () => modal.close();
+    showDialog(modal);
   }
 
-  const posterContent = e.poster
-    ? `<img src="${e.poster}" alt="" loading="lazy" onerror="this.style.display='none'">`
-    : `<div class="tile-no-poster">${e.show || "No poster"}</div>`;
+  async function fetchMediaMetadata(item, type) {
+    try {
+      let url;
+      if (type === "movie") {
+        // Try to fetch by title and year
+        const params = new URLSearchParams();
+        if (item.title) params.append("title", item.title);
+        if (item.year) params.append("year", item.year);
+        url = `${API}/media/metadata/movie?${params}`;
+      } else {
+        // TV - fetch series metadata by show name
+        const params = new URLSearchParams();
+        if (item.show) params.append("title", item.show);
+        url = `${API}/media/metadata/series?${params}`;
+      }
 
-  const showTitle = e.show || "-";
-  const epTitle = e.title || "";
-  const subtitle = [epLabel, fmtRes(e.resolution), e.size_gb != null ? `${e.size_gb.toFixed(1)} GB` : null].filter(Boolean).join(" · ");
+      const resp = await fetch(url);
+      if (!resp.ok) return;
 
-  return `
-    <div class="media-tile ${rowClass}${ignoredClass}" data-row-key="${key}">
-      <div class="tile-poster-area">
-        <input type="checkbox" class="tile-checkbox row-select" ${checked} title="Select">
-        ${statusPill}
-        ${posterContent}
-        ${progressOverlay}
-      </div>
-      <div class="tile-body">
-        <div class="tile-title title-clickable" title="${showTitle.replace(/"/g, "&quot;")}">${showTitle}</div>
-        ${epTitle ? `<div class="tile-meta" style="color:var(--text)">${epTitle}</div>` : ""}
-        ${subtitle ? `<div class="tile-meta">${subtitle}</div>` : ""}
-        <div class="tile-actions">${actionHtml(e, "tv", "")}</div>
-      </div>
-    </div>
-  `;
-}
+      const metadata = await resp.json();
+      if ($("#modal-path").textContent === item.path && metadata && metadata.description) {
+        const descGroup = $("#modal-description-group");
+        $("#modal-description").textContent = metadata.description;
+        descGroup.style.display = "block";
 
-function _renderTVTiles(displayed, items) {
-  const grid = $("#tv-tile-grid");
-  if (!grid) return;
-  if (displayed.length === 0) {
-    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;color:var(--text-muted);text-align:center;padding:40px">${items.length === 0 ? "No TV shows found" : "No matches"}</div>`;
-    return;
-  }
-  patchTableRows(grid, displayed, {
-    keyFn: e => e.path,
-    sigFn: _tvTileSig,
-    buildRowFn: _buildTVTileHtml,
-    wireRowFn: _wireTVRow,
-  });
-}
+        // Show genres if available
+        if (metadata.genres) {
+          $("#modal-genres").textContent = metadata.genres;
+        }
 
-function renderTVTable(items) {
-  const body = $("#tv-body");
-  const thead = $("#tv-thead");
-  currentMediaItems.tv = items;
-
-  const readyItems = items.filter(e => e.status === "ready");
-  tvStats.count = readyItems.length;
-  tvStats.sizeGb = readyItems.reduce((sum, e) => sum + (e.size_gb || 0), 0);
-  updateMediaStats();
-
-  const displayed = getDisplayedTV();
-
-  const newTheadHtml = tvTheadHtml();
-  if (_tvTheadHtml !== newTheadHtml) {
-    thead.innerHTML = newTheadHtml;
-    _tvTheadHtml = newTheadHtml;
-    thead.querySelectorAll("th.sortable").forEach(th => {
-      th.addEventListener("click", () => {
-        const col = th.dataset.sort;
-        if (tvSort.col === col) tvSort.dir = tvSort.dir === "asc" ? "desc" : "asc";
-        else { tvSort.col = col; tvSort.dir = "asc"; }
-        _tvTheadHtml = "";
-        fetchPage("tv", { reset: true });
-      });
-    });
-    const selectAll = thead.querySelector(".select-all");
-    if (selectAll) {
-      selectAll.addEventListener("change", () => {
-        const dsp = getDisplayedTV();
-        if (selectAll.checked) dsp.forEach(d => tvSelection.add(d.path));
-        else dsp.forEach(d => tvSelection.delete(d.path));
-        renderTVTable(currentMediaItems.tv);
-      });
+        // Show rating if available
+        if (metadata.rating) {
+          $("#modal-rating").textContent = `Rating: ${metadata.rating}`;
+        }
+      }
+    } catch (e) {
+      console.debug("Failed to fetch metadata:", e);
     }
   }
-
-  if (displayed.length === 0) {
-    body.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:40px">${items.length === 0 ? "No TV shows found" : "No matches"}</td></tr>`;
-    _renderTVTiles(displayed, items);
-    updateBulkActionBar("tv");
-    updateSelectAllState("tv");
-    return;
-  }
-
-  hasProcessingItems = items.some(e => e.status === "processing" || e.status === "queued" || e.status === "pending" || e.status === "re-encoding") || hasProcessingItems;
-
-  patchTableRows(body, displayed, {
-    keyFn: e => e.path,
-    sigFn: _tvRowSig,
-    buildRowFn: _buildTVRowHtml,
-    wireRowFn: _wireTVRow,
-  });
-
-  _renderTVTiles(displayed, items);
-
-  updateBulkActionBar("tv");
-  updateSelectAllState("tv");
-}
-
-async function loadTV(forceRefresh = false){
-  return fetchPage("tv", { reset: true, force: !!forceRefresh });
-}
-
-// Stub — real implementation assigned later in the IIFE kickoff. Declared as a
-// function declaration so it's hoisted and safe to call before the kickoff runs.
-function _updateSelectAllBanner(type) { /* no-op until kickoff installs real impl */ }
-  $("#refresh-movies").addEventListener("click", () => loadMovies(true));
-  $("#refresh-tv").addEventListener("click", () => loadTV(true));
-  const _enrichAllMovies = $("#enrich-all-movies");
-  if (_enrichAllMovies) _enrichAllMovies.addEventListener("click", () => handleEnrichAll());
-  const _enrichAllTV = $("#enrich-all-tv");
-  if (_enrichAllTV) _enrichAllTV.addEventListener("click", () => handleEnrichAll());
-
-  // ----- Filter event listeners (debounced server-side fetch) -----
-  let _movieSearchTimer = null;
-  $("#movie-search").addEventListener("input", (e) => {
-    clearTimeout(_movieSearchTimer);
-    _movieSearchTimer = setTimeout(() => {
-      movieFilter.text = e.target.value.trim();
-      fetchPage("movie", { reset: true });
-    }, 250);
-  });
-  $("#movie-status-filter").addEventListener("change", (e) => {
-    movieFilter.status = e.target.value;
-    fetchPage("movie", { reset: true });
-  });
-
-  let _tvSearchTimer = null;
-  $("#tv-search").addEventListener("input", (e) => {
-    clearTimeout(_tvSearchTimer);
-    _tvSearchTimer = setTimeout(() => {
-      tvFilter.text = e.target.value.trim();
-      fetchPage("tv", { reset: true });
-    }, 250);
-  });
-  $("#tv-status-filter").addEventListener("change", (e) => {
-    tvFilter.status = e.target.value;
-    fetchPage("tv", { reset: true });
-  });
-
-  // Tile-mode sort dropdowns
-  $$(".tile-sort-select").forEach(sel => {
-    sel.addEventListener("change", (e) => {
-      const target = sel.dataset.sortTarget;
-      const [col, dir] = e.target.value.split(":");
-      const sortObj = target === "movie" ? movieSort : tvSort;
-      sortObj.col = col;
-      sortObj.dir = dir;
-      _moviesTheadHtml = ""; _tvTheadHtml = "";  // force thead re-render so arrows update on next table view
-      fetchPage(target, { reset: true });
-    });
-  });
-
-  // ----- Bulk action button listeners -----
-  $$(".bulk-transcode").forEach(btn => {
-    btn.addEventListener("click", () => handleBulkTranscode(btn.dataset.type));
-  });
-  $$(".bulk-ignore").forEach(btn => {
-    btn.addEventListener("click", () => handleBulkIgnore(btn.dataset.type));
-  });
-  $$(".bulk-delete").forEach(btn => {
-    btn.addEventListener("click", () => handleBulkDelete(btn.dataset.type));
-  });
-  $$(".bulk-enrich").forEach(btn => {
-    btn.addEventListener("click", () => handleBulkEnrich(btn.dataset.type));
-  });
 
   // ----- Settings -----
   let settingsSchema = {};
@@ -1979,50 +1137,49 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       renderSettingsNav();
       // Show first section by default
       const firstSection = Object.keys(settingsSchema)[0];
-      if (firstSection) showSettingsSection(firstSection);
+      if (firstSection) showSettingsSection(settingsSchema[currentSection] ? currentSection : firstSection);
     } catch (e) {
-      container.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">Failed to load: ${e.message}</div>`;
-      console.error("Settings load error:", e);
+      container.innerHTML = `<div style="padding:40px;text-align:center;color:var(--danger)">Failed to load: ${escapeHtml(e.message)}</div>`;
+      $("#save-settings").disabled = true;
     }
   }
 
   function renderSettingsNav() {
     const navContainer = $("#settings-subnav");
     navContainer.innerHTML = "";
+    $("#settings-picker").replaceChildren();
 
     for (const [sectionKey, section] of Object.entries(settingsSchema)) {
       const btn = document.createElement("button");
       btn.className = "nav-subitem";
       btn.dataset.section = sectionKey;
       btn.textContent = section.label;
-      btn.addEventListener("click", () => {
-        // Show settings view
-        $$(".nav-item").forEach(x => x.classList.remove("active"));
-        settingsNavItem.classList.add("active");
-        $$(".view").forEach(v => v.classList.toggle("visible", v.id === "view-settings"));
-        // Show selected section
-        showSettingsSection(sectionKey);
-      });
+      btn.onclick = () => showSettingsSection(sectionKey);
       navContainer.appendChild(btn);
+      $("#settings-picker").add(new Option(section.label,sectionKey));
     }
   }
+  $("#settings-picker").onchange = e => {
+    showSettingsSection(e.target.value);
+    window.scrollTo(0,0);
+  };
 
   function showSettingsSection(sectionKey) {
-    currentSection = sectionKey;
     const section = settingsSchema[sectionKey];
     if (!section) return;
-
-    // Update nav active state in sidebar subnav
+    currentSection = sectionKey;
+    $("#settings-picker").value = sectionKey;
     $$(".nav-subitem").forEach(btn => {
-      btn.classList.toggle("active", btn.dataset.section === sectionKey);
+      if (btn.dataset.section === sectionKey) btn.setAttribute("aria-current","page");
+      else btn.removeAttribute("aria-current");
     });
-
-    // Update title
     $("#settings-section-title").textContent = section.label;
-
-    // Render fields
-    const container = $("#settings-container");
-    container.innerHTML = "";
+    // Detached sections cannot overwrite a more recent selection on slow networks.
+    const container = document.createElement("div");
+    container.className = "settings-content";
+    container.id = "settings-container";
+    $("#settings-container").replaceWith(container);
+    updateSettingsUI();
 
     // Special handling for integrations section
     if (section.type === "integrations") {
@@ -2109,17 +1266,14 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
   // ----- Integrations Section -----
   const INTEGRATION_ICONS = {
-    radarr:   '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm-8 12.5L6 13V11l6 3.5L18 11v2l-6 3.5zM18 9l-6 3.5L6 9V7l6 3.5L18 7v2z"/></svg>',
-    sonarr:   '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M21 3H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/><path d="M8 10l5 3-5 3z"/></svg>',
-    jellyfin: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l7 4.5-7 4.5z"/></svg>',
-    tvdb:     '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 4h16v2H4zm0 4h16v12H4zm4 3v6h8v-6zm2 2h4v2h-4z"/></svg>',
-    tmdb:     '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 4v1h-2V4c0-.55-.45-1-1-1H9c-.55 0-1 .45-1 1v1H6V4c0-.55-.45-1-1-1s-1 .45-1 1v16c0 .55.45 1 1 1s1-.45 1-1v-1h2v1c0 .55.45 1 1 1h6c.55 0 1-.45 1-1v-1h2v1c0 .55.45 1 1 1s1-.45 1-1V4c0-.55-.45-1-1-1s-1 .45-1 1zM8 17H6v-2h2zm0-4H6v-2h2zm0-4H6V7h2zm10 8h-2v-2h2zm0-4h-2v-2h2zm0-4h-2V7h2z"/></svg>',
-    omdb:     '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></svg>',
+    radarr:icon("movies"), sonarr:icon("tv"), jellyfin:icon("play"),
+    tvdb:icon("table"), tmdb:icon("tiles"), omdb:icon("metadata")
   };
 
   function getIntegrationStatus(cardKey, card, connData) {
     if (card.has_webhook && connData && connData[cardKey]) {
       const conn = connData[cardKey];
+      if (conn.error) return {cls:"conn-error",text:"Connection error"};
       if (conn.connected) return {cls: "conn-connected", text: "Connected"};
       if (conn.configured) return {cls: "conn-disconnected", text: "Not Connected"};
     }
@@ -2147,7 +1301,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
     for (const [cardKey, card] of Object.entries(section.cards)) {
       const status = getIntegrationStatus(cardKey, card, _integrationsConnData);
-      const cardEl = document.createElement("div");
+      const cardEl = document.createElement("button");
       cardEl.className = "integration-card";
       cardEl.dataset.card = cardKey;
       cardEl.innerHTML = `
@@ -2183,7 +1337,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
   }
 
   function showIntegrationModal(cardKey, card, section) {
-    const modal = document.createElement("div");
+    const modal = document.createElement("dialog");
     modal.className = "modal-overlay";
     modal.innerHTML = `
       <div class="modal-content integration-modal">
@@ -2217,57 +1371,41 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         <div class="connection-actions">${renderConnectionActions(cardKey, conn)}</div>
       `;
 
-      webhookContainer.querySelectorAll(".btn-connect").forEach(btn => {
-        btn.addEventListener("click", async () => {
-          btn.disabled = true; btn.textContent = "Connecting...";
-          try {
-            const r = await fetch(`${API}/connections/${btn.dataset.service}`, {method: "POST"});
-            if (r.ok) {
-              const cr = await fetch(`${API}/connections`, {headers:{Accept:"application/json"}, cache:"no-store"});
-              _integrationsConnData = cr.ok ? await cr.json() : {};
-              const conn2 = _integrationsConnData[cardKey];
-              webhookContainer.querySelector(".connection-status").innerHTML = renderConnectionStatus(conn2);
-              webhookContainer.querySelector(".connection-actions").innerHTML = renderConnectionActions(cardKey, conn2);
-              attachWebhookListeners(webhookContainer, cardKey, card, section);
-              refreshIntegrationCards();
-            } else {
-              const d = await r.json(); alert(`Failed: ${d.error || "Unknown error"}`);
-              btn.disabled = false; btn.textContent = "Connect";
-            }
-          } catch (e) { alert(`Failed: ${e.message}`); btn.disabled = false; btn.textContent = "Connect"; }
-        });
-      });
-      webhookContainer.querySelectorAll(".btn-disconnect").forEach(btn => {
-        btn.addEventListener("click", async () => {
-          if (!confirm(`Disconnect ${cardKey}? The webhook will be removed.`)) return;
-          btn.disabled = true; btn.textContent = "Disconnecting...";
-          try {
-            const r = await fetch(`${API}/connections/${btn.dataset.service}`, {method: "DELETE"});
-            if (r.ok) {
-              const cr = await fetch(`${API}/connections`, {headers:{Accept:"application/json"}, cache:"no-store"});
-              _integrationsConnData = cr.ok ? await cr.json() : {};
-              const conn2 = _integrationsConnData[cardKey];
-              webhookContainer.querySelector(".connection-status").innerHTML = renderConnectionStatus(conn2);
-              webhookContainer.querySelector(".connection-actions").innerHTML = renderConnectionActions(cardKey, conn2);
-              attachWebhookListeners(webhookContainer, cardKey, card, section);
-              refreshIntegrationCards();
-            } else {
-              const d = await r.json(); alert(`Failed: ${d.error || "Unknown error"}`);
-              btn.disabled = false; btn.textContent = "Disconnect";
-            }
-          } catch (e) { alert(`Failed: ${e.message}`); btn.disabled = false; btn.textContent = "Disconnect"; }
-        });
-      });
-      webhookContainer.querySelectorAll(".btn-test").forEach(btn => {
-        btn.addEventListener("click", async () => {
-          btn.disabled = true; btn.textContent = "Testing...";
-          try {
-            const r = await fetch(`${API}/connections/${btn.dataset.service}/test`, {method: "POST"});
-            const d = await r.json();
-            alert(r.ok ? `${cardKey} test successful!` : `Test failed: ${d.error || "Unknown error"}`);
-          } catch (e) { alert(`Test failed: ${e.message}`); }
-          finally { btn.disabled = false; btn.textContent = "Test"; }
-        });
+      // The buttons change with the connection state. Keep the handler on the parent.
+      webhookContainer.addEventListener("click", async event => {
+        const button = event.target.closest("button[data-service]");
+        if (!button) return;
+        const disconnect = button.classList.contains("btn-disconnect");
+        const test = button.classList.contains("btn-test");
+        if (disconnect && !await confirmAction(`Disconnect ${card.label}?`,
+            "The webhook will be removed.","Disconnect",true)) return;
+        const label = button.textContent;
+        button.disabled = true;
+        button.textContent = test ? "Testing…" : disconnect ? "Disconnecting…" : "Connecting…";
+        try {
+          const response = await fetch(`${API}/connections/${cardKey}${test ? "/test" : ""}`,
+            {method:disconnect ? "DELETE" : "POST"});
+          if (!response.ok) throw Error((await response.json()).error || "Connection failed");
+          if (test) {
+            showToast({_custom:`${card.label} test successful`});
+            return;
+          }
+          const result = await fetch(`${API}/connections`,{cache:"no-store"});
+          if (!result.ok) throw Error("Could not refresh webhook status.");
+          _integrationsConnData = await result.json();
+          const connection = _integrationsConnData[cardKey];
+          webhookContainer.querySelector(".connection-status").innerHTML = renderConnectionStatus(connection);
+          const actions = webhookContainer.querySelector(".connection-actions");
+          actions.innerHTML = renderConnectionActions(cardKey,connection);
+          actions.querySelector("button")?.focus({preventScroll:true});
+          refreshIntegrationCards();
+        } catch (e) {
+          showToast({error:e.message});
+        } finally {
+          button.disabled = false;
+          button.textContent = label;
+          if (modal.open && document.activeElement === document.body) button.focus({preventScroll:true});
+        }
       });
     }
 
@@ -2292,18 +1430,8 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       });
     }
 
-    // Close handlers
-    const closeModal = () => { modal.remove(); refreshIntegrationCards(); updateSettingsUI(); };
-    modal.querySelector(".modal-close-btn").addEventListener("click", closeModal);
-    modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
-    const escHandler = (e) => { if (e.key === "Escape") { closeModal(); document.removeEventListener("keydown", escHandler); } };
-    document.addEventListener("keydown", escHandler);
-
-    document.body.appendChild(modal);
-  }
-
-  function attachWebhookListeners(webhookContainer, cardKey, card, section) {
-    // Re-attach listeners after innerHTML replacement — handled inline above
+    modal.querySelector(".modal-close-btn").onclick = () => modal.close();
+    showDialog(modal, () => { refreshIntegrationCards(); updateSettingsUI(); });
   }
 
   // A field may declare the values of another field it's relevant for, e.g. encoder
@@ -2333,7 +1461,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
   }
 
   function renderSettingField(parent, fieldKey, field) {
-    const value = settingsModified[fieldKey] || "";
+    const value = String(settingsModified[fieldKey] ?? "");
     const isModified = settingsModified[fieldKey] !== settingsOriginal[fieldKey];
     const isPassword = field.type === "password";
     const isSelect = field.type === "select";
@@ -2361,6 +1489,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         // Reshape the form when this field gates others (e.g. Encode Backend).
         if (settingsDependencyKeys().has(fieldKey)) {
           showSettingsSection(currentSection);
+          document.getElementById("set-" + fieldKey)?.focus({preventScroll:true});
           return;
         }
         updateSettingsUI();
@@ -2409,7 +1538,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         <h3>Presets</h3>
         <div style="display:flex;gap:8px">
           <button type="button" class="btn btn-ghost" id="btn-restore-presets" style="font-size:12px">Restore Defaults</button>
-          <button type="button" class="btn btn-ghost" id="btn-new-preset">+ New Preset</button>
+          <button type="button" class="btn btn-ghost" id="btn-new-preset">${icon("add")}New preset</button>
         </div>
       </div>
       <div class="preset-cards" id="preset-cards"></div>
@@ -2525,14 +1654,14 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       if (isAuto) badge = "Dynamic";
 
       let html = `
-        <div class="preset-card-name">${escapeHtml(preset.name)}</div>
+        <button class="preset-card-name" aria-pressed="${preset.id === activePresetId}">${escapeHtml(preset.name)}</button>
         <div class="preset-card-badge">${badge}</div>
       `;
       if (preset.id === activePresetId) {
-        html += `<div class="preset-card-active">● Active</div>`;
+        html += `<div class="preset-card-active">Active</div>`;
       }
       if (!preset.is_default) {
-        html += `<button type="button" class="preset-card-delete" title="Delete preset">&times;</button>`;
+        html += `<button type="button" class="preset-card-delete" aria-label="Delete preset ${escapeHtml(preset.name)}" title="Delete preset">${icon("close")}</button>`;
       }
       card.innerHTML = html;
 
@@ -2563,7 +1692,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       if (isActive && !dot) {
         const d = document.createElement("div");
         d.className = "preset-card-active";
-        d.textContent = "● Active";
+        d.textContent = "Active";
         card.appendChild(d);
       } else if (!isActive && dot) {
         dot.remove();
@@ -2578,7 +1707,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({preset_id: preset.id}),
       });
-      if (!r.ok) return;
+      if (!r.ok) throw Error(`HTTP ${r.status}`);
       activePresetId = preset.id;
 
       // For non-Auto presets, update form fields
@@ -2594,9 +1723,10 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       // Re-render encoding section to swap between rules editor and fields
       if (currentSection === "encoding") {
         showSettingsSection("encoding");
+        $(".preset-card.active .preset-card-name")?.focus({preventScroll:true});
       }
     } catch (e) {
-      alert("Failed to activate preset: " + e.message);
+      showToast({error:"Failed to activate preset: " + e.message});
     }
   }
 
@@ -2620,7 +1750,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       });
       const data = await r.json();
       if (!r.ok) {
-        alert(data.error || "Failed to create preset");
+        showToast({error:data.error || "Failed to create preset"});
         return;
       }
       encodingPresets.push(data.preset);
@@ -2629,12 +1759,12 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       $("#new-preset-form").style.display = "none";
       nameInput.value = "";
     } catch (e) {
-      alert("Failed to create preset: " + e.message);
+      showToast({error:"Failed to create preset: " + e.message});
     }
   }
 
   async function deletePreset(id, name) {
-    if (!confirm(`Delete preset "${name}"?`)) return;
+    if (!await confirmAction("Delete preset?",name,"Delete",true)) return;
     try {
       const r = await fetch(`${API}/encoding-presets/${id}`, {method: "DELETE"});
       if (r.ok) {
@@ -2643,7 +1773,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         detectActivePreset();
       }
     } catch (e) {
-      alert("Failed to delete preset: " + e.message);
+      showToast({error:"Failed to delete preset: " + e.message});
     }
   }
 
@@ -2660,7 +1790,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         detectActivePreset();
       }
     } catch (e) {
-      alert("Failed to restore presets: " + e.message);
+      showToast({error:"Failed to restore presets: " + e.message});
     }
   }
 
@@ -2701,7 +1831,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     ];
 
     function presetSelect(selected, idx, field) {
-      let html = `<select class="rule-select" data-idx="${idx}" data-field="${field}">`;
+      let html = `<select class="rule-select" aria-label="${idx < 0 ? "Fallback preset" : "Use preset"}" data-idx="${idx}" data-field="${field}">`;
       for (const p of targetPresets) {
         html += `<option value="${p.id}"${p.id === selected ? " selected" : ""}>${escapeHtml(p.name)}</option>`;
       }
@@ -2734,24 +1864,24 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
           <div class="auto-rule-card" data-idx="${i}">
             <div class="auto-rule-header">
               <span class="auto-rule-number">${i + 1}</span>
-              <input type="text" class="auto-rule-name" data-idx="${i}" value="${escapeHtml(rule.name || "")}" placeholder="Rule name...">
+              <input type="text" aria-label="Rule name" class="auto-rule-name" data-idx="${i}" value="${escapeHtml(rule.name || "")}" placeholder="Rule name...">
               <div class="auto-rule-actions">
-                ${i > 0 ? `<button class="btn-rule-move" data-idx="${i}" data-dir="up" title="Move up">&#9650;</button>` : ""}
-                ${i < rules.length - 1 ? `<button class="btn-rule-move" data-idx="${i}" data-dir="down" title="Move down">&#9660;</button>` : ""}
-                <button class="btn-rule-delete" data-idx="${i}" title="Delete rule">&times;</button>
+                ${i > 0 ? `<button class="btn-rule-move" data-idx="${i}" data-dir="up" aria-label="Move up" title="Move up">${icon("up")}</button>` : ""}
+                ${i < rules.length - 1 ? `<button class="btn-rule-move" data-idx="${i}" data-dir="down" aria-label="Move down" title="Move down">${icon("down")}</button>` : ""}
+                <button class="btn-rule-delete" data-idx="${i}" aria-label="Delete rule" title="Delete rule">${icon("trash")}</button>
               </div>
             </div>
             <div class="auto-rule-body">
               <div class="auto-rule-conditions">
                 <div class="auto-rule-condition">
                   <label>Resolution</label>
-                  <select class="rule-select" data-idx="${i}" data-field="resolution">
+                  <select class="rule-select" aria-label="Resolution" data-idx="${i}" data-field="resolution">
                     ${RESOLUTION_OPTIONS.map(o => `<option value="${o.value}"${(c.resolution || "") === o.value ? " selected" : ""}>${o.label}</option>`).join("")}
                   </select>
                 </div>
                 <div class="auto-rule-condition">
                   <label>Media Type</label>
-                  <select class="rule-select" data-idx="${i}" data-field="media_type">
+                  <select class="rule-select" aria-label="Media type" data-idx="${i}" data-field="media_type">
                     <option value=""${!c.media_type ? " selected" : ""}>Any</option>
                     <option value="movie"${c.media_type === "movie" ? " selected" : ""}>Movie</option>
                     <option value="tv"${c.media_type === "tv" ? " selected" : ""}>TV</option>
@@ -2778,7 +1908,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
           ${presetSelect(fallbackId, -1, "fallback")}
         </div>
         <div class="auto-rules-actions">
-          <button class="btn btn-ghost" id="btn-add-rule">+ Add Rule</button>
+          <button class="btn btn-ghost" id="btn-add-rule">${icon("add")}Add rule</button>
           <button class="btn btn-primary" id="btn-save-rules">Save Rules</button>
           <span class="auto-rules-status" id="auto-rules-status"></span>
         </div>
@@ -2893,85 +2023,13 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
   }
 
   // ----- Connections Section -----
-  async function renderConnectionsSection(container) {
-    container.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted)">Loading connections...</div>`;
-
-    try {
-      const r = await fetch(`${API}/connections`, {headers:{Accept:"application/json"}, cache:"no-store"});
-      const data = r.ok ? await r.json() : {};
-
-      container.innerHTML = `
-        <div class="connections-grid">
-          <div class="connection-card" id="conn-radarr">
-            <div class="connection-header">
-              <span class="connection-icon">🎬</span>
-              <h3>Radarr</h3>
-            </div>
-            <div class="connection-status" id="radarr-status">
-              ${renderConnectionStatus(data.radarr)}
-            </div>
-            <div class="connection-actions">
-              ${renderConnectionActions("radarr", data.radarr)}
-            </div>
-            ${renderExtraExtensionsBlock("radarr", data.radarr)}
-          </div>
-
-          <div class="connection-card" id="conn-sonarr">
-            <div class="connection-header">
-              <span class="connection-icon">📺</span>
-              <h3>Sonarr</h3>
-            </div>
-            <div class="connection-status" id="sonarr-status">
-              ${renderConnectionStatus(data.sonarr)}
-            </div>
-            <div class="connection-actions">
-              ${renderConnectionActions("sonarr", data.sonarr)}
-            </div>
-            ${renderExtraExtensionsBlock("sonarr", data.sonarr)}
-          </div>
-        </div>
-
-        <div class="connections-info">
-          <p>Webhooks allow Radarr/Sonarr to notify Transcodarr when new media is imported, eliminating the need for external post-processing scripts.</p>
-          <p>Make sure the Radarr/Sonarr URL and API Key are configured in their respective settings sections.</p>
-        </div>
-      `;
-
-      // Add event listeners
-      container.querySelectorAll(".btn-connect").forEach(btn => {
-        btn.addEventListener("click", () => connectService(btn.dataset.service));
-      });
-      container.querySelectorAll(".btn-disconnect").forEach(btn => {
-        btn.addEventListener("click", () => disconnectService(btn.dataset.service));
-      });
-      container.querySelectorAll(".btn-test").forEach(btn => {
-        btn.addEventListener("click", () => testConnection(btn.dataset.service));
-      });
-      container.querySelectorAll("[data-ext-service]").forEach(card => {
-        loadExtraExtensions(card.dataset.extService, card);
-      });
-      container.querySelectorAll(".btn-ext-apply").forEach(btn => {
-        btn.addEventListener("click", () => applyExtraExtensions(btn.dataset.service));
-      });
-      container.querySelectorAll(".btn-ext-recommended").forEach(btn => {
-        btn.addEventListener("click", () => {
-          const input = container.querySelector(`#ext-input-${btn.dataset.service}`);
-          if (input) input.value = input.dataset.recommended || ".srt,.nfo,.jpg";
-        });
-      });
-
-    } catch (e) {
-      container.innerHTML = `<div style="padding:20px;color:var(--danger)">Failed to load connections: ${e.message}</div>`;
-    }
-  }
-
   function renderConnectionStatus(conn) {
     if (!conn) return `<span class="conn-badge conn-unknown">Unknown</span>`;
     if (!conn.configured) {
       return `<span class="conn-badge conn-not-configured">Not Configured</span><p class="conn-hint">Configure URL and API key in settings first</p>`;
     }
     if (conn.error) {
-      return `<span class="conn-badge conn-error">Error</span><p class="conn-hint">${conn.error}</p>`;
+      return `<span class="conn-badge conn-error">Error</span><p class="conn-hint">${escapeHtml(maskCredentials(conn.error))}</p>`;
     }
     if (conn.connected) {
       return `<span class="conn-badge conn-connected">Connected</span><p class="conn-hint">Webhook registered</p>`;
@@ -2986,7 +2044,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     if (conn.connected) {
       return `
         <button class="btn btn-ghost btn-test" data-service="${service}">Test</button>
-        <button class="btn btn-disconnect" data-service="${service}">Disconnect</button>
+        <button class="btn btn-danger btn-disconnect" data-service="${service}">Disconnect</button>
       `;
     }
     return `<button class="btn btn-primary btn-connect" data-service="${service}">Connect</button>`;
@@ -2996,7 +2054,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     if (!conn || !conn.configured) return "";
     return `
       <div class="connection-extras" data-ext-service="${service}">
-        <label class="connection-extras-label">Preserve file extensions</label>
+        <label class="connection-extras-label" for="ext-input-${service}">File extensions</label>
         <div class="connection-extras-row">
           <input type="text" class="connection-extras-input" id="ext-input-${service}"
                  placeholder="loading..." disabled>
@@ -3006,7 +2064,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
                   title="Push to ${service}" disabled>Apply</button>
         </div>
         <p class="conn-hint" id="ext-hint-${service}">
-          Extensions ${service} treats as managed extras; others get deleted on disk scan.
+          During a disk scan, ${service} keeps files with these extensions and deletes other extras.
         </p>
       </div>
     `;
@@ -3027,7 +2085,8 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       applyBtn.disabled = false;
       recBtn.disabled = false;
     } catch (e) {
-      input.placeholder = `Error: ${e.message}`;
+      input.placeholder = "Unavailable";
+      card.querySelector(".conn-hint").textContent = maskCredentials(e.message);
     }
   }
 
@@ -3051,70 +2110,10 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       input.value = data.extraFileExtensions || value;
       if (hint) hint.textContent = `Applied: ${data.extraFileExtensions}`;
     } catch (e) {
-      alert(`Failed to apply: ${e.message}`);
+      showToast({error:`Failed to apply: ${e.message}`});
     } finally {
       btn.disabled = false;
       btn.textContent = oldText;
-    }
-  }
-
-  async function connectService(service) {
-    const btn = document.querySelector(`.btn-connect[data-service="${service}"]`);
-    if (btn) { btn.disabled = true; btn.textContent = "Connecting..."; }
-
-    try {
-      const r = await fetch(`${API}/connections/${service}`, {method: "POST"});
-      const data = await r.json();
-      if (r.ok) {
-        // Refresh the connections view
-        renderConnectionsSection($("#settings-container"));
-      } else {
-        alert(`Failed to connect: ${data.error || "Unknown error"}`);
-        if (btn) { btn.disabled = false; btn.textContent = "Connect"; }
-      }
-    } catch (e) {
-      alert(`Failed to connect: ${e.message}`);
-      if (btn) { btn.disabled = false; btn.textContent = "Connect"; }
-    }
-  }
-
-  async function disconnectService(service) {
-    if (!confirm(`Disconnect ${service}? The webhook will be removed.`)) return;
-
-    const btn = document.querySelector(`.btn-disconnect[data-service="${service}"]`);
-    if (btn) { btn.disabled = true; btn.textContent = "Disconnecting..."; }
-
-    try {
-      const r = await fetch(`${API}/connections/${service}`, {method: "DELETE"});
-      const data = await r.json();
-      if (r.ok) {
-        renderConnectionsSection($("#settings-container"));
-      } else {
-        alert(`Failed to disconnect: ${data.error || "Unknown error"}`);
-        if (btn) { btn.disabled = false; btn.textContent = "Disconnect"; }
-      }
-    } catch (e) {
-      alert(`Failed to disconnect: ${e.message}`);
-      if (btn) { btn.disabled = false; btn.textContent = "Disconnect"; }
-    }
-  }
-
-  async function testConnection(service) {
-    const btn = document.querySelector(`.btn-test[data-service="${service}"]`);
-    if (btn) { btn.disabled = true; btn.textContent = "Testing..."; }
-
-    try {
-      const r = await fetch(`${API}/connections/${service}/test`, {method: "POST"});
-      const data = await r.json();
-      if (r.ok) {
-        alert(`${service} test successful!`);
-      } else {
-        alert(`Test failed: ${data.error || "Unknown error"}`);
-      }
-    } catch (e) {
-      alert(`Test failed: ${e.message}`);
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = "Test"; }
     }
   }
 
@@ -3124,7 +2123,8 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
     try {
       const r = await fetch(`${API}/subtitle-providers`, {headers:{Accept:"application/json"}, cache:"no-store"});
-      const data = r.ok ? await r.json() : {providers: {}};
+      if (!r.ok) throw Error(`HTTP ${r.status}`);
+      const data = await r.json();
 
       let providersHtml = "";
       for (const [providerId, provider] of Object.entries(data.providers)) {
@@ -3150,39 +2150,12 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         `;
       }
 
-      // Also render the regular fields (like FFSUBSYNC_MAX_OFFSET)
-      let fieldsHtml = "";
-      if (section.fields && Object.keys(section.fields).length > 0) {
-        fieldsHtml = `<div class="settings-fields subtitle-settings-fields">`;
-        for (const [fieldKey, field] of Object.entries(section.fields)) {
-          const value = settingsModified[fieldKey] || "";
-          const isModified = settingsModified[fieldKey] !== settingsOriginal[fieldKey];
-          const isPassword = field.type === "password";
-
-          fieldsHtml += `
-            <div class="setting-field${isModified ? " modified" : ""}" data-key="${fieldKey}">
-              <label for="set-${fieldKey}">${field.label}</label>
-              <div class="input-wrap">
-                <input type="${isPassword ? "password" : "text"}"
-                       id="set-${fieldKey}"
-                       data-key="${fieldKey}"
-                       placeholder="${field.placeholder || ""}"
-                       value="${escapeHtml(value)}"
-                       autocomplete="off">
-                ${isPassword ? `<button type="button" class="btn-reveal" data-for="set-${fieldKey}">Show</button>` : ""}
-              </div>
-            </div>
-          `;
-        }
-        fieldsHtml += `</div>`;
-      }
-
       container.innerHTML = `
         <div class="subtitle-providers-section">
           <div class="providers-grid">
             ${providersHtml}
           </div>
-          ${fieldsHtml}
+          <div class="settings-fields subtitle-settings-fields"></div>
           <div class="providers-info">
             <p>Add multiple accounts for OpenSubtitles.com to rotate through when download limits are reached.</p>
             <p>Enable Podnapisi as a fallback provider (no account required).</p>
@@ -3190,13 +2163,10 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         </div>
       `;
 
-      // Add event listeners for the regular settings fields
-      container.querySelectorAll(".subtitle-settings-fields input").forEach(input => {
-        input.addEventListener("input", (e) => {
-          settingsModified[e.target.dataset.key] = e.target.value;
-          updateSettingsUI();
-        });
-      });
+      const fields = container.querySelector(".subtitle-settings-fields");
+      for (const [key, field] of Object.entries(section.fields || {})) {
+        if (fieldApplies(field)) renderSettingField(fields,key,field);
+      }
 
       // Add event listeners for provider actions
       container.querySelectorAll(".btn-add-account").forEach(btn => {
@@ -3210,7 +2180,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       });
 
     } catch (e) {
-      container.innerHTML = `<div style="padding:20px;color:var(--danger)">Failed to load providers: ${e.message}</div>`;
+      container.innerHTML = `<div style="padding:20px;color:var(--danger)">Failed to load providers: ${escapeHtml(e.message)}</div>`;
     }
   }
 
@@ -3221,8 +2191,8 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         accountsListHtml += `
           <div class="account-item">
             <span class="account-user">${escapeHtml(acc.user)}</span>
-            <span class="account-status">${acc.has_pass ? '●' : '○'}</span>
-            <button class="btn btn-sm btn-ghost btn-remove-account" data-provider="${providerId}" data-username="${escapeHtml(acc.user)}" title="Remove account">✕</button>
+            <span class="account-status">${acc.has_pass ? 'Password saved' : 'No password'}</span>
+            <button class="btn btn-sm btn-danger btn-remove-account" data-provider="${providerId}" data-username="${escapeHtml(acc.user)}" aria-label="Remove account" title="Remove account">${icon("trash")}</button>
           </div>
         `;
       }
@@ -3235,7 +2205,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         <div class="accounts-list">
           ${accountsListHtml}
         </div>
-        <button class="btn btn-sm btn-add-account" data-provider="${providerId}">+ Add Account</button>
+        <button class="btn btn-sm btn-add-account" data-provider="${providerId}">${icon("add")}Add account</button>
       </div>
     `;
   }
@@ -3244,7 +2214,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     return `
       <div class="provider-toggle-wrap">
         <label class="toggle-label">
-          <input type="checkbox" class="provider-toggle" data-provider="${providerId}" ${provider.enabled ? 'checked' : ''}>
+          <input type="checkbox" class="provider-toggle" role="switch" aria-label="Enable ${escapeHtml(provider.name)}" data-provider="${providerId}" ${provider.enabled ? 'checked' : ''}>
           <span class="toggle-text">${provider.enabled ? 'Enabled' : 'Disabled'}</span>
         </label>
       </div>
@@ -3253,17 +2223,17 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
   function showAddAccountModal(providerId) {
     // Create modal
-    const modal = document.createElement("div");
+    const modal = document.createElement("dialog");
     modal.className = "modal-overlay";
     modal.innerHTML = `
       <div class="modal-content add-account-modal">
         <h3>Add Account</h3>
         <div class="modal-field">
-          <label>Username</label>
+          <label for="new-account-user">Username</label>
           <input type="text" id="new-account-user" placeholder="username" autocomplete="off">
         </div>
         <div class="modal-field">
-          <label>Password</label>
+          <label for="new-account-pass">Password</label>
           <input type="password" id="new-account-pass" placeholder="password" autocomplete="off">
         </div>
         <div class="modal-actions">
@@ -3273,18 +2243,18 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       </div>
     `;
 
-    document.body.appendChild(modal);
+    showDialog(modal);
 
     const userInput = modal.querySelector("#new-account-user");
     const passInput = modal.querySelector("#new-account-pass");
 
-    modal.querySelector(".modal-cancel").addEventListener("click", () => modal.remove());
+    modal.querySelector(".modal-cancel").addEventListener("click", () => modal.close());
     modal.querySelector(".modal-confirm").addEventListener("click", async () => {
       const user = userInput.value.trim();
       const pass = passInput.value.trim();
 
       if (!user || !pass) {
-        alert("Username and password are required");
+        showToast({error:"Username and password are required"});
         return;
       }
 
@@ -3297,27 +2267,22 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         const data = await r.json();
 
         if (r.ok) {
-          modal.remove();
+          modal.close();
           // Refresh the section
-          renderSubtitleProvidersSection($("#settings-container"), settingsSchema["subtitles"]);
+          if (currentSection === "subtitles") showSettingsSection("subtitles");
         } else {
-          alert(data.error || "Failed to add account");
+          showToast({error:data.error || "Failed to add account"});
         }
       } catch (e) {
-        alert("Failed to add account: " + e.message);
+        showToast({error:"Failed to add account: " + e.message});
       }
-    });
-
-    // Close on overlay click
-    modal.addEventListener("click", (e) => {
-      if (e.target === modal) modal.remove();
     });
 
     userInput.focus();
   }
 
   async function removeProviderAccount(providerId, username) {
-    if (!confirm(`Remove account "${username}"?`)) return;
+    if (!await confirmAction("Remove account?",username,"Remove",true)) return;
 
     try {
       const r = await fetch(`${API}/subtitle-providers/${providerId}/accounts/${encodeURIComponent(username)}`, {
@@ -3327,12 +2292,12 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
       if (r.ok) {
         // Refresh the section
-        renderSubtitleProvidersSection($("#settings-container"), settingsSchema["subtitles"]);
+        if (currentSection === "subtitles") showSettingsSection("subtitles");
       } else {
-        alert(data.error || "Failed to remove account");
+        showToast({error:data.error || "Failed to remove account"});
       }
     } catch (e) {
-      alert("Failed to remove account: " + e.message);
+      showToast({error:"Failed to remove account: " + e.message});
     }
   }
 
@@ -3347,12 +2312,12 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
       if (r.ok) {
         // Refresh the section
-        renderSubtitleProvidersSection($("#settings-container"), settingsSchema["subtitles"]);
+        if (currentSection === "subtitles") showSettingsSection("subtitles");
       } else {
-        alert(data.error || "Failed to toggle provider");
+        showToast({error:data.error || "Failed to toggle provider"});
       }
     } catch (e) {
-      alert("Failed to toggle provider: " + e.message);
+      showToast({error:"Failed to toggle provider: " + e.message});
     }
   }
 
@@ -3370,6 +2335,12 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  let savingSettings = false;
+
+  function modifiedKeys() {
+    return Object.keys(settingsModified).filter(key => settingsModified[key] !== settingsOriginal[key]);
+  }
+
   function updateSettingsUI() {
     // Update modified indicators for visible fields
     $$(".setting-field[data-key]").forEach(fieldEl => {
@@ -3378,15 +2349,14 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       fieldEl.classList.toggle("modified", isModified);
     });
 
-    // Update status text
-    const modifiedCount = Object.keys(settingsModified).filter(k => settingsModified[k] !== settingsOriginal[k]).length;
+    const modifiedCount = modifiedKeys().length;
     const status = $("#settings-status");
-    if (modifiedCount > 0) {
-      status.textContent = `${modifiedCount} unsaved`;
-      status.className = "settings-status";
-    } else {
-      status.textContent = "";
-    }
+    status.className = "settings-status";
+    status.textContent = modifiedCount ? `${modifiedCount} unsaved` : "";
+    const save = $("#save-settings");
+    save.disabled = savingSettings || !modifiedCount;
+    save.hidden = !modifiedCount && (currentSection === "hardware" ||
+      (currentSection === "encoding" && _isAutoPresetActive()));
 
     // Update active preset indicator
     if (currentSection === "encoding") detectActivePreset();
@@ -3396,69 +2366,44 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     const btn = $("#save-settings");
     const status = $("#settings-status");
 
+    // Send only the edits shown in the form, preserving later edits during the request.
+    const changes = Object.fromEntries(modifiedKeys().map(key => [key,settingsModified[key]]));
+    savingSettings = true;
     btn.disabled = true;
-    btn.textContent = "Saving...";
-
+    btn.textContent = "Saving…";
+    let failed = false;
     try {
       const r = await fetch(`${API}/settings`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(settingsModified)
+        body: JSON.stringify(changes)
       });
       const data = await r.json();
-
-      if (data.status === "ok" || data.status === "partial") {
-        for (const key of data.updated) {
-          settingsOriginal[key] = settingsModified[key];
-        }
-        status.textContent = "Saved!";
-        status.className = "settings-status success";
-        updateSettingsUI();
-        updateStatus();
-
-        setTimeout(() => {
-          if (status.classList.contains("success")) {
-            status.textContent = "";
-            status.className = "settings-status";
-          }
-        }, 3000);
-      } else {
-        status.textContent = "Failed to save";
-        status.className = "settings-status error";
-      }
-    } catch (e) {
-      status.textContent = "Error saving";
-      status.className = "settings-status error";
+      if (!r.ok || !Array.isArray(data.updated)) throw Error();
+      for (const key of data.updated) settingsOriginal[key] = changes[key];
+      failed = data.status === "partial" || data.updated.length !== Object.keys(changes).length;
+      updateStatus();
+      updateWorkerStatus();
+    } catch {
+      failed = true;
     } finally {
-      btn.disabled = false;
+      savingSettings = false;
       btn.textContent = "Save";
+      updateSettingsUI();
+      if (failed) {
+        status.className = "settings-status error";
+        status.textContent = "Could not save all changes";
+      } else if (!modifiedKeys().length) {
+        status.textContent = "Saved";
+        status.className = "settings-status success";
+        setTimeout(() => {
+          if (status.classList.contains("success")) status.textContent = "";
+        },3000);
+      }
     }
   }
 
   $("#save-settings").addEventListener("click", saveSettings);
-
-  // ----- Start/Stop -----
-  btnStart.addEventListener("click", async () => { btnStart.disabled = true; try{ await fetch(`${API}/start`, {method:"POST"});}catch{} updateStatus();});
-  btnStop .addEventListener("click", async () => { btnStop .disabled = true; try{ await fetch(`${API}/stop`,  {method:"POST"});}catch{} updateStatus();});
-
-  // ----- Poll scanning status -----
-  async function pollScanStatus() {
-    // Only poll if we're actively scanning
-    if (moviesScanning || tvScanning) {
-      if (moviesScanning) loadMovies(false);
-      if (tvScanning) loadTV(false);
-    }
-  }
-
-  // ----- Poll processing items -----
-  async function pollProcessing() {
-    // Refresh media tables to update processing progress
-    if (hasProcessingItems) {
-      hasProcessingItems = false; // Reset, will be set by render if still processing
-      loadMovies(false);
-      loadTV(false);
-    }
-  }
 
   // ----- System Stats -----
   let statsData = null;
@@ -3469,21 +2414,11 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     if (!statsViewActive) return;
     try {
       const r = await fetch(`${API}/system/stats`, {cache:"no-store"});
-      if (!r.ok) return;
-      statsData = await r.json();
-      renderStatGauges();
-      renderLineChart("cpu-chart", statsData.history.timestamps, statsData.history.cpu, {
-        color: "var(--accent)", maxY: 100, suffix: "%", label: "CPU"
-      });
-      renderLineChart("ram-chart", statsData.history.timestamps, statsData.history.ram, {
-        color: "var(--accent-2)", maxY: 100, suffix: "%", label: "RAM"
-      });
-      renderDiskMiniChart();
-      // Auto-update modal chart if open
-      if (_chartModalOpen && (_chartModalOpen.type === "cpu" || _chartModalOpen.type === "ram")) {
-        renderModalChart(_chartModalOpen.type, _chartModalOpen.range);
-      }
-    } catch {}
+      if (!r.ok) throw Error();
+      _applyStats(await r.json());
+    } catch {
+      if (!statsData) $$(".stat-live").forEach(el => el.textContent = "Unavailable");
+    }
   }
 
   // ----- Settings → Hardware: detection + read-only passthrough env -----
@@ -3499,7 +2434,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     const sessions = ok && b.max_sessions ? `max ${b.max_sessions} concurrent` : "";
     return `
       <div class="hw-row${ok ? " hw-on" : " hw-off"}">
-        <div class="hw-status">${ok ? "●" : "○"}</div>
+        <div class="hw-status">${icon(ok ? "check" : "ignore")}</div>
         <div class="hw-main">
           <div class="hw-name">${escapeHtml(b.label || b.id)}</div>
           <div class="hw-detail">${escapeHtml(detail)}</div>${decode}
@@ -3562,7 +2497,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     }
 
     container.innerHTML = `
-      <div class="hw-active-banner">✓ Hardware transcoding active — node <b>${escapeHtml(caps.node_id)}</b></div>
+      <div class="hw-active-banner">Hardware available on <b>${escapeHtml(caps.node_id)}</b></div>
       <div class="hw-subhead">Detected backends</div>
       <div class="hw-body">${backends}</div>
       <div class="hw-subhead">Passthrough configuration <span class="hw-ro">(read-only · set via compose / .env)</span></div>
@@ -3570,10 +2505,14 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       <div class="hw-enable">
         <b>To use it:</b> select a hardware encoding preset (e.g. <b>4K Downscale (QSV)</b>),
         or point an Auto rule at one.
-        <button class="btn btn-sm" id="hw-goto-encoding">Open Encoding presets →</button>
+        <button class="btn btn-sm" id="hw-goto-encoding">Open encoding presets ${icon("right")}</button>
       </div>`;
     const goto = container.querySelector("#hw-goto-encoding");
-    if (goto) goto.addEventListener("click", () => showSettingsSection("encoding"));
+    if (goto) goto.addEventListener("click", () => {
+      showSettingsSection("encoding");
+      window.scrollTo(0,0);
+      $("#btn-new-preset")?.focus({preventScroll:true});
+    });
   }
 
   async function loadStorageHistory() {
@@ -3619,7 +2558,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     container.innerHTML = `
       <div style="display:flex;flex-direction:column;justify-content:center;height:100%;gap:8px">
         <div style="font-size:13px;color:var(--muted)">${Math.round(pct)}% used</div>
-        <div style="background:var(--bg-soft);border-radius:6px;height:24px;overflow:hidden">
+        <div style="background:var(--border);border-radius:6px;height:24px;overflow:hidden">
           <div style="height:100%;width:${pct}%;background:${pct > 90 ? 'var(--danger)' : 'var(--ok)'};border-radius:6px;transition:width 0.5s"></div>
         </div>
         <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted)">
@@ -3645,7 +2584,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       return;
     }
 
-    const W = opts.W || 600, H = opts.H || 160, PAD_L = 36, PAD_R = 10, PAD_T = 10, PAD_B = 24;
+    const W = container.clientWidth || 600, H = container.clientHeight || 160, PAD_L = 36, PAD_R = 20, PAD_T = 10, PAD_B = 24;
     const plotW = W - PAD_L - PAD_R;
     const plotH = H - PAD_T - PAD_B;
     const maxY = opts.maxY || Math.max(...values, 1);
@@ -3671,8 +2610,8 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
 
     // Time labels (show ~4-6 labels)
     let timeLabels = "";
-    const labelCount = Math.min(6, timestamps.length);
-    const step = Math.max(1, Math.floor(timestamps.length / labelCount));
+    const labelCount = Math.min(W < 360 ? 3 : 6, timestamps.length);
+    const step = Math.max(1, Math.ceil(timestamps.length / labelCount));
     for (let i = 0; i < timestamps.length; i += step) {
       const d = new Date(timestamps[i] * 1000);
       const lbl = `${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}`;
@@ -3743,80 +2682,7 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
       return;
     }
 
-    const rect = container.getBoundingClientRect();
-    const W = Math.round(rect.width) || 900, H = Math.round(rect.height) || 200, PAD_L = 50, PAD_R = 10, PAD_T = 10, PAD_B = 28;
-    const plotW = W - PAD_L - PAD_R;
-    const plotH = H - PAD_T - PAD_B;
-
-    const timestamps = data.map(r => r.recorded_at);
-    const usedVals = data.map(r => r.used_bytes);
-    const maxTotal = Math.max(...data.map(r => r.total_bytes), 1);
-    const tMin = timestamps[0], tMax = timestamps[timestamps.length - 1];
-    const tRange = tMax - tMin || 1;
-
-    function x(i) { return PAD_L + ((timestamps[i] - tMin) / tRange) * plotW; }
-    function y(v) { return PAD_T + plotH - (v / maxTotal) * plotH; }
-
-    // Grid lines
-    let gridLines = "";
-    for (let pct of [25, 50, 75, 100]) {
-      const val = pct / 100 * maxTotal;
-      const gy = y(val);
-      gridLines += `<line x1="${PAD_L}" y1="${gy}" x2="${W - PAD_R}" y2="${gy}" class="chart-grid"/>`;
-      gridLines += `<text x="${PAD_L - 4}" y="${gy + 3}" text-anchor="end" class="chart-label">${_fmtBytes(val)}</text>`;
-    }
-
-    // Data polyline
-    const points = usedVals.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
-    const areaPoints = `${x(0).toFixed(1)},${y(0).toFixed(1)} ${points} ${x(usedVals.length - 1).toFixed(1)},${(PAD_T + plotH).toFixed(1)} ${x(0).toFixed(1)},${(PAD_T + plotH).toFixed(1)}`;
-
-    // Date labels
-    let dateLabels = "";
-    const labelCount = Math.min(8, timestamps.length);
-    const step = Math.max(1, Math.floor(timestamps.length / labelCount));
-    for (let i = 0; i < timestamps.length; i += step) {
-      const d = new Date(timestamps[i] * 1000);
-      const lbl = `${d.getMonth() + 1}/${d.getDate()}`;
-      dateLabels += `<text x="${x(i).toFixed(1)}" y="${H - 2}" text-anchor="middle" class="chart-label">${lbl}</text>`;
-    }
-
-    container.innerHTML = `
-      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="display:block">
-        ${gridLines}
-        <polygon points="${areaPoints}" fill="var(--ok)" class="chart-area"/>
-        <polyline points="${points}" stroke="var(--ok)" class="chart-line"/>
-        ${dateLabels}
-      </svg>`;
-
-    // Tooltip
-    const svg = container.querySelector("svg");
-    let tooltip = container.querySelector(".chart-tooltip");
-    if (!tooltip) {
-      tooltip = document.createElement("div");
-      tooltip.className = "chart-tooltip";
-      tooltip.style.display = "none";
-      container.appendChild(tooltip);
-    }
-
-    svg.addEventListener("mousemove", (e) => {
-      const rect = svg.getBoundingClientRect();
-      const mx = (e.clientX - rect.left) / rect.width * W;
-      let closest = 0, minDist = Infinity;
-      for (let i = 0; i < timestamps.length; i++) {
-        const dist = Math.abs(x(i) - mx);
-        if (dist < minDist) { minDist = dist; closest = i; }
-      }
-      const d = new Date(timestamps[closest] * 1000);
-      const dateStr = d.toLocaleDateString() + " " + d.toLocaleTimeString();
-      tooltip.textContent = `Used: ${_fmtBytes(usedVals[closest])} / ${_fmtBytes(data[closest].total_bytes)} — ${dateStr}`;
-      tooltip.style.display = "block";
-      const pxX = (e.clientX - rect.left);
-      const pxY = (e.clientY - rect.top);
-      tooltip.style.left = `${Math.min(pxX + 10, rect.width - 240)}px`;
-      tooltip.style.top = `${Math.max(pxY - 30, 0)}px`;
-    });
-
-    svg.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+    renderStorageChartTo("storage-chart", data, container.clientWidth, container.clientHeight);
   }
 
   // ----- Chart Modal -----
@@ -3832,24 +2698,24 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     const ranges = isCpuRam
       ? [{ label: "1h", sec: 3600 }, { label: "2h", sec: 7200 }, { label: "6h", sec: 21600 }, { label: "12h", sec: 43200 }, { label: "24h", sec: 86400 }]
       : [{ label: "7d", sec: 604800 }, { label: "30d", sec: 2592000 }, { label: "90d", sec: 7776000 }, { label: "All", sec: 0 }];
-    const defaultSec = isCpuRam ? 21600 : 2592000;
+    const defaultSec = isCpuRam ? 21600 : (parseInt($("#storage-range").value,10) || 0) * 86400;
 
-    const overlay = document.createElement("div");
+    const overlay = document.createElement("dialog");
     overlay.className = "modal-overlay chart-modal-overlay";
     overlay.innerHTML = `
       <div class="chart-modal">
         <div class="chart-modal-header">
           <h3>${title}</h3>
-          <button class="modal-close chart-modal-close">&times;</button>
+          <button class="icon-button modal-close chart-modal-close" aria-label="Close chart">${icon("close")}</button>
         </div>
         <div class="chart-modal-body">
-          <div class="toggle-group chart-range-group">
-            ${ranges.map(r => `<button class="toggle-btn${r.sec === defaultSec ? ' active' : ''}" data-sec="${r.sec}">${r.label}</button>`).join("")}
+          <div class="toggle-group chart-range-group" role="group" aria-label="Time range">
+            ${ranges.map(r => `<button class="toggle-btn${r.sec === defaultSec ? ' active' : ''}" aria-pressed="${r.sec === defaultSec}" data-sec="${r.sec}">${r.label}</button>`).join("")}
           </div>
           <div class="chart-modal-chart" id="chart-modal-canvas"></div>
         </div>
       </div>`;
-    document.body.appendChild(overlay);
+    showDialog(overlay, () => { _chartModalOpen = null; });
 
     _chartModalOpen = { type, range: defaultSec };
 
@@ -3859,23 +2725,17 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     // Range button clicks
     overlay.querySelectorAll(".chart-range-group .toggle-btn").forEach(btn => {
       btn.addEventListener("click", () => {
-        overlay.querySelectorAll(".chart-range-group .toggle-btn").forEach(b => b.classList.remove("active"));
-        btn.classList.add("active");
+        overlay.querySelectorAll(".chart-range-group .toggle-btn").forEach(b => {
+          b.classList.toggle("active",b === btn);
+          b.setAttribute("aria-pressed",String(b === btn));
+        });
         const sec = parseInt(btn.dataset.sec, 10);
         _chartModalOpen = { type, range: sec };
         renderModalChart(type, sec);
       });
     });
 
-    // Close handlers
-    function closeModal() {
-      _chartModalOpen = null;
-      overlay.remove();
-    }
-    overlay.querySelector(".chart-modal-close").addEventListener("click", closeModal);
-    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeModal(); });
-    const escHandler = (e) => { if (e.key === "Escape") { closeModal(); document.removeEventListener("keydown", escHandler); } };
-    document.addEventListener("keydown", escHandler);
+    overlay.querySelector(".chart-modal-close").onclick = () => overlay.close();
   }
 
   function renderModalChart(type, rangeSec) {
@@ -3924,14 +2784,14 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
         container.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--muted);font-size:13px">Not enough data for this range</div>`;
         return;
       }
-      renderStorageChartTo("chart-modal-canvas", data, 900, 380);
+      renderStorageChartTo("chart-modal-canvas", data, container.clientWidth, container.clientHeight);
     }
   }
 
   function renderStorageChartTo(containerId, data, W, H) {
     const container = $(`#${containerId}`);
     if (!container) return;
-    const PAD_L = 50, PAD_R = 10, PAD_T = 10, PAD_B = 28;
+    const PAD_L = 50, PAD_R = 20, PAD_T = 10, PAD_B = 28;
     const plotW = W - PAD_L - PAD_R;
     const plotH = H - PAD_T - PAD_B;
     const timestamps = data.map(r => r.recorded_at);
@@ -3955,8 +2815,8 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     const areaPoints = `${x(0).toFixed(1)},${y(0).toFixed(1)} ${points} ${x(usedVals.length - 1).toFixed(1)},${(PAD_T + plotH).toFixed(1)} ${x(0).toFixed(1)},${(PAD_T + plotH).toFixed(1)}`;
 
     let dateLabels = "";
-    const labelCount = Math.min(8, timestamps.length);
-    const step = Math.max(1, Math.floor(timestamps.length / labelCount));
+    const labelCount = Math.min(8, Math.max(2, Math.floor(plotW / 55)), timestamps.length);
+    const step = Math.max(1, Math.ceil(timestamps.length / labelCount));
     for (let i = 0; i < timestamps.length; i += step) {
       const d = new Date(timestamps[i] * 1000);
       const lbl = `${d.getMonth() + 1}/${d.getDate()}`;
@@ -3998,152 +2858,9 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     });
     svg.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
   }
-
-  // Watch for stats view becoming visible
-  const _origNavClick = null;
-  // Detect view changes to start/stop stats polling
-  function checkStatsView() {
-    const statsView = $("#view-stats");
-    const isVisible = statsView && statsView.classList.contains("visible");
-    if (isVisible && !statsViewActive) {
-      statsViewActive = true;
-      updateSystemStats();
-      loadStorageHistory();
-    } else if (!isVisible) {
-      statsViewActive = false;
-    }
-  }
-
-  // Hook into nav clicks to detect stats view
-  $$(".nav-item").forEach(b => {
-    b.addEventListener("click", () => setTimeout(checkStatsView, 50));
-  });
-
-  // Wire storage range selector
-  const storageRange = $("#storage-range");
-  if (storageRange) {
-    storageRange.addEventListener("change", () => renderStorageChart());
-  }
-
-  // Redraw storage chart on resize
-  let resizeTimer;
-  window.addEventListener("resize", () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => renderStorageChart(), 150);
-  });
-
-  // Clickable stat cards → chart modal
-  const statCards = $$(".stat-card");
-  const cardTypes = ["cpu", "ram", "disk"];
-  statCards.forEach((card, i) => {
-    if (cardTypes[i] === "disk") return; // disk card has no modal
-    card.addEventListener("click", () => showChartModal(cardTypes[i]));
-  });
-
-  // Clickable storage panel header → storage chart modal
-  const storagePanelHead = document.querySelector("#storage-panel .panel-head");
-  if (storagePanelHead) {
-    storagePanelHead.addEventListener("click", (e) => {
-      // Don't open modal if clicking on the range dropdown
-      if (e.target.closest("select")) return;
-      showChartModal("storage");
-    });
-  }
-
-  // ----- SSE delta appliers -----
-  function _overlayDelta(arrKey, d) {
-    // Phase 4: SSE only carries in-flight items. Overlay onto loaded REST pages.
-    // - If item.path is in loadedKeys → update in place (live progress)
-    // - If item is in-flight AND not yet loaded → prepend (newly queued)
-    // - Otherwise → ignore (outside loaded pages or already-completed)
-    const arr = currentMediaItems[arrKey];
-    const loadedKeys = new Set(arr.map(x => x.path));
-    let mutated = false;
-    for (const item of (d.changed || [])) {
-      const idx = arr.findIndex(x => x.path === item.path);
-      if (idx !== -1) {
-        arr[idx] = item;
-        mutated = true;
-      } else if (item.status === "pending" || item.status === "queued" ||
-                 item.status === "processing" || item.status === "re-encoding") {
-        arr.unshift(item);
-        loadedKeys.add(item.path);
-        mutated = true;
-      }
-    }
-    for (const path of (d.removed || [])) {
-      const idx = arr.findIndex(x => x.path === path);
-      if (idx !== -1) {
-        arr.splice(idx, 1);
-        mutated = true;
-      }
-    }
-    return mutated;
-  }
-
-  function _applyMoviesDelta(d) {
-    if (_overlayDelta("movies", d)) renderMoviesTable(currentMediaItems.movies);
-  }
-
-  function _applyTVDelta(d) {
-    if (_overlayDelta("tv", d)) renderTVTable(currentMediaItems.tv);
-  }
-
-  function _applyCacheProgress(d) {
-    moviesScanning = d.movies_scanning === true;
-    tvScanning = d.tv_scanning === true;
-    const refreshM = $("#refresh-movies");
-    if (refreshM) {
-      refreshM.textContent = moviesScanning ? `Scanning (${d.movies_count || 0})…` : "Refresh";
-      refreshM.disabled = !!moviesScanning;
-    }
-    const refreshT = $("#refresh-tv");
-    if (refreshT) {
-      refreshT.textContent = tvScanning ? `Scanning (${d.tv_count || 0})…` : "Refresh";
-      refreshT.disabled = !!tvScanning;
-    }
-    // When a scan transitions from scanning → done, refetch the current view so newly cached items appear
-    if (d._wasMoviesScanning === true && !moviesScanning) fetchPage("movie", { reset: true });
-    if (d._wasTVScanning     === true && !tvScanning)     fetchPage("tv",    { reset: true });
-  }
-  // Track scanning state across cache_progress events to detect "scan finished" transitions
-  let _lastMoviesScanning = null, _lastTVScanning = null;
-  const _origApplyCacheProgress = _applyCacheProgress;
-  _applyCacheProgress = function (d) {
-    d._wasMoviesScanning = _lastMoviesScanning;
-    d._wasTVScanning = _lastTVScanning;
-    _lastMoviesScanning = d.movies_scanning === true;
-    _lastTVScanning = d.tv_scanning === true;
-    _origApplyCacheProgress(d);
-  };
-
   function _applyStatus(d) {
     const running = (d.status || d.running) === "running" || d.running === true;
     setRunningUI(running);
-  }
-
-  function _applyWorkers(payload) {
-    workerStatus = payload || workerStatus;
-    const mw = workerStatus.manual_workers || 0;
-    const aw = workerStatus.auto_workers || 0;
-    const am = workerStatus.active_manual_jobs || 0;
-    const aa = workerStatus.active_auto_jobs || 0;
-    const autoCount = $("#auto-worker-count"); const autoPill = $("#auto-workers");
-    if (autoCount) autoCount.textContent = aw > 0 ? `${aa}/${aw}` : "off";
-    if (autoPill) { autoPill.classList.toggle("busy", aw > 0 && aa >= aw); autoPill.classList.toggle("off", aw === 0); }
-    const autoGroup = $("#auto-group");
-    if (autoGroup) autoGroup.title = aw > 0 ? `Auto: ${aa} active / ${aw} workers` : "Auto: disabled";
-    const manualCount = $("#manual-worker-count"); const manualPill = $("#manual-workers");
-    if (manualCount) manualCount.textContent = mw > 0 ? `${am}/${mw}` : "off";
-    if (manualPill) { manualPill.classList.toggle("busy", mw > 0 && am >= mw); manualPill.classList.toggle("off", mw === 0); }
-    const manualBadge = $("#manual-badge");
-    if (manualBadge) {
-      if (mw === 0) { manualBadge.textContent = "Off"; manualBadge.className = "badge badge-off"; }
-      else if (am >= mw) { manualBadge.textContent = "Busy"; manualBadge.className = "badge badge-busy"; }
-      else { manualBadge.textContent = "Ready"; manualBadge.className = "badge badge-ready"; }
-    }
-    const manualGroup = $("#manual-group");
-    if (manualGroup) manualGroup.title = mw > 0 ? `Manual: ${am} active / ${mw} workers` : "Manual: disabled";
   }
 
   function _applyLogChunk(d) {
@@ -4171,197 +2888,91 @@ function _updateSelectAllBanner(type) { /* no-op until kickoff installs real imp
     }
   }
 
-  // ----- Kickoff -----
-  // First-paint: synchronous loads keep tables/status populated for ~500ms before SSE catches up.
-  // Logs are NOT pre-populated synchronously — the SSE log stream sends a reset on connect,
-  // which would otherwise clear any pre-painted text and cause a flash.
+  // A progress event updates only rows already in this query. REST resolves
+  // arrivals, removals and order changes, including matches on paths or metadata.
+  function overlayDelta(list, delta) {
+    const changed = new Map((delta.changed || []).map(item => [item.path,item]));
+    let refresh = !!delta.removed?.length;
+    const field = list.sort.value.split(":")[0];
+    let repaint = false;
+    list.items = list.items.map(item => {
+      const next = changed.get(item.path);
+      if (!next) return item;
+      changed.delete(item.path);
+      if (next.status !== item.status || next.ignored !== item.ignored ||
+          (field in next && next[field] !== item[field])) refresh = true;
+      repaint = true;
+      return {...item,...next};
+    });
+    if (repaint) renderList(list);
+    if (refresh || changed.size) fetchPage(list);
+  }
+
+  function cacheProgress(data) {
+    for (const list of lists) {
+      const scanning = data[list.key + "_scanning"];
+      const finished = list.scanning && !scanning;
+      setScanning(list,scanning,data[list.key + "_count"]);
+      if (finished) fetchPage(list);
+    }
+  }
+
+  function checkStatsView() {
+    if ((currentView === "stats") === statsViewActive) return;
+    statsViewActive = !statsViewActive;
+    if (statsViewActive) {
+      updateSystemStats();
+      loadStorageHistory();
+      systemStream = openStream("/events/system",{stats:_applyStats},() => {
+        statsPoll = setInterval(updateSystemStats,5000);
+      });
+    } else {
+      systemStream?.close();
+      clearInterval(statsPoll);
+    }
+  }
+
+  let systemStream, statsPoll, resizeTimer;
+  $("#storage-range").onchange = renderStorageChart;
+  $$("[data-chart]").forEach(button => button.onclick = () => showChartModal(button.dataset.chart));
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!statsViewActive) return;
+      if (statsData) _applyStats(statsData);
+      renderStorageChart();
+      if (_chartModalOpen) renderModalChart(_chartModalOpen.type,_chartModalOpen.range);
+    },150);
+  });
+
+  lists.forEach(initLibrary);
   updateStatus();
   updateWorkerStatus();
-  loadMovies(); loadTV();
   loadSettings();
-
-  // Open SSE streams. Each one falls back to its old polling timer if it can't connect.
-  openStream("/events/status", {
-    status: _applyStatus,
-    workers: _applyWorkers,
-  }, () => {
-    setInterval(updateStatus, 2000);
-    setInterval(updateWorkerStatus, 2000);
+  setInterval(loadStorageHistory,300000);
+  openStream("/events/status",{status:_applyStatus, workers:_applyWorkers},() => {
+    setInterval(updateStatus,2000);
+    setInterval(updateWorkerStatus,2000);
   });
-
-  openStream("/events/media", {
-    movies_delta: _applyMoviesDelta,
-    tv_delta: _applyTVDelta,
-    cache_progress: _applyCacheProgress,
-  }, () => {
-    setInterval(pollScanStatus, 2000);
-    setInterval(pollProcessing, 3000);
+  let mediaPolling = false;
+  openStream("/events/media",{
+    movies_delta:d => overlayDelta(lists[0],d),
+    tv_delta:d => overlayDelta(lists[1],d),
+    cache_progress:cacheProgress,
+  },() => {
+    mediaPolling = true;
+    setInterval(() => {
+      for (const list of lists) {
+        const busy = workerStatus.active_auto_jobs || workerStatus.active_manual_jobs || workerStatus.queued_jobs;
+        if (list.scanning || (busy && !list.root.hidden) ||
+            list.items.some(i => ["processing","queued","pending","re-encoding"].includes(i.status))) {
+          if (!list.inflight) fetchPage(list);
+        }
+      }
+    },3000);
   });
-
-  openStream("/events/logs", {
-    log_chunk: _applyLogChunk,
-  }, () => {
+  openStream("/events/logs",{log_chunk:_applyLogChunk},() => {
     pollLogs();
-    setInterval(pollLogs, 1500);
+    setInterval(pollLogs,1500);
   });
-
-  // System stats stream is opened lazily when the stats view becomes active (see checkStatsView)
-  let _systemStream = null;
-  const _origCheckStatsView = checkStatsView;
-  checkStatsView = function () {
-    const wasActive = statsViewActive;
-    _origCheckStatsView();
-    if (statsViewActive && !wasActive && !_systemStream) {
-      _systemStream = openStream("/events/system", { stats: _applyStats }, () => {
-        setInterval(updateSystemStats, 5000);
-      });
-    } else if (!statsViewActive && _systemStream) {
-      try { _systemStream.close(); } catch {}
-      _systemStream = null;
-    }
-  };
-
-  setInterval(loadStorageHistory, 300000); // Storage history every 5 min — left as polling, changes too rarely to bother with SSE
-
-  // ----- View toggle (table ↔ tile) with localStorage persistence -----
-  function _applyViewMode(target, mode) {
-    const tableWrap = $(`#${target === "movie" ? "movies" : "tv"}-table-wrap`);
-    const tileGrid  = $(`#${target === "movie" ? "movies" : "tv"}-tile-grid`);
-    if (!tableWrap || !tileGrid) return;
-    const showTiles = mode === "tile";
-    tableWrap.classList.toggle("hidden", showTiles);
-    tileGrid.classList.toggle("hidden", !showTiles);
-    // Update toggle button active state
-    $$(`.view-toggle-group[data-view-target="${target}"] .view-toggle`).forEach(b => {
-      b.classList.toggle("active", b.dataset.view === mode);
-    });
-  }
-
-  function _setViewMode(target, mode) {
-    try { localStorage.setItem(`transcodarr_${target}_view`, mode); } catch {}
-    _applyViewMode(target, mode);
-  }
-
-  function _initViewMode(target) {
-    let mode = "table";
-    try {
-      const saved = localStorage.getItem(`transcodarr_${target}_view`);
-      if (saved) mode = saved;
-      else if (window.innerWidth < 768) mode = "tile";   // phones get tiles by default
-    } catch {}
-    _applyViewMode(target, mode);
-  }
-
-  $$(".view-toggle-group").forEach(group => {
-    const target = group.dataset.viewTarget;
-    group.querySelectorAll(".view-toggle").forEach(btn => {
-      btn.addEventListener("click", () => _setViewMode(target, btn.dataset.view));
-    });
-  });
-
-  _initViewMode("movie");
-  _initViewMode("tv");
-
-  // ----- Show/hide tile sort dropdown based on active view -----
-  function _syncTileSortVisibility(target, mode) {
-    const sel = $(`.tile-sort-select[data-sort-target="${target}"]`);
-    if (sel) sel.classList.toggle("hidden", mode !== "tile");
-    if (sel && mode === "tile") {
-      const sortObj = target === "movie" ? movieSort : tvSort;
-      sel.value = `${sortObj.col}:${sortObj.dir}`;
-    }
-  }
-  // Hook view-toggle clicks (additive — runs alongside _setViewMode)
-  $$(".view-toggle-group").forEach(group => {
-    const target = group.dataset.viewTarget;
-    group.querySelectorAll(".view-toggle").forEach(btn => {
-      btn.addEventListener("click", () => _syncTileSortVisibility(target, btn.dataset.view));
-    });
-  });
-  // Apply on init — must match the same default logic as _initViewMode (auto-tile on phones)
-  ["movie", "tv"].forEach(t => {
-    let mode = "table";
-    try {
-      const saved = localStorage.getItem(`transcodarr_${t}_view`);
-      if (saved) mode = saved;
-      else if (window.innerWidth < 768) mode = "tile";
-    } catch {}
-    _syncTileSortVisibility(t, mode);
-  });
-
-  // ----- Select-all-matching banner -----
-  _updateSelectAllBanner = function (type) {
-    const store = _storeFor(type);
-    const sel = type === "movie" ? movieSelection : tvSelection;
-    const banner = $(`#${type}-select-all-banner`);
-    if (!banner) return;
-    const totalLoaded = (type === "movie" ? currentMediaItems.movies : currentMediaItems.tv).length;
-    const allLoadedSelected = totalLoaded > 0 && sel.size >= totalLoaded;
-    const hasMoreThanLoaded = store.totalCount > totalLoaded;
-    const showBanner = allLoadedSelected && hasMoreThanLoaded && !store.selectAllMatching;
-    const showActive = store.selectAllMatching;
-    banner.classList.toggle("hidden", !showBanner && !showActive);
-    const textEl = banner.querySelector(".banner-text");
-    const selBtn = banner.querySelector('[data-action="select-all-matching"]');
-    const clrBtn = banner.querySelector('[data-action="clear-select-matching"]');
-    if (showActive) {
-      textEl.textContent = `All ${store.totalCount} matching items will be acted on by bulk operations.`;
-      selBtn.classList.add("hidden");
-      clrBtn.classList.remove("hidden");
-    } else if (showBanner) {
-      textEl.textContent = `${sel.size} selected. ${store.totalCount - totalLoaded} more match this filter.`;
-      selBtn.classList.remove("hidden");
-      clrBtn.classList.add("hidden");
-      selBtn.textContent = `Select all ${store.totalCount} matching`;
-    }
-  };
-  $$(".select-all-matching-banner").forEach(banner => {
-    banner.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-action]");
-      if (!btn) return;
-      const target = btn.dataset.target;
-      const store = _storeFor(target);
-      if (btn.dataset.action === "select-all-matching") {
-        store.selectAllMatching = true;
-      } else if (btn.dataset.action === "clear-select-matching") {
-        store.selectAllMatching = false;
-        if (target === "movie") movieSelection.clear();
-        else tvSelection.clear();
-      }
-      if (target === "movie") renderMoviesTable(currentMediaItems.movies);
-      else renderTVTable(currentMediaItems.tv);
-      _updateSelectAllBanner(target);
-    });
-  });
-
-  // ----- IntersectionObserver for infinite scroll -----
-  function _wireSentinel(target) {
-    const el = $(`.paging-sentinel[data-paging-target="${target}"]`);
-    if (!el) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting) {
-        const store = _storeFor(target);
-        if (store.hasMore && !store.inflight) fetchPage(target, { reset: false });
-      }
-    }, { rootMargin: "400px" });
-    observer.observe(el);
-  }
-  _wireSentinel("movie");
-  _wireSentinel("tv");
-
-  // ----- Scroll-to-top floating button -----
-  const _scrollTopBtn = $("#scroll-top-btn");
-  if (_scrollTopBtn) {
-    let _scrollTopRaf = null;
-    const _updateScrollTopBtn = () => {
-      _scrollTopRaf = null;
-      _scrollTopBtn.classList.toggle("hidden", window.scrollY < 300);
-    };
-    window.addEventListener("scroll", () => {
-      if (!_scrollTopRaf) _scrollTopRaf = requestAnimationFrame(_updateScrollTopBtn);
-    }, { passive: true });
-    _scrollTopBtn.addEventListener("click", () => {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    });
-  }
 })();

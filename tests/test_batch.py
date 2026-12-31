@@ -8,7 +8,9 @@ Covers:
   - Batch API endpoints
 """
 
+import json
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +21,37 @@ from transcodarr_core.worker_pool import (
     WorkerPoolManager,
 )
 from web.shared_state import apply_filters
+
+
+@pytest.mark.parametrize("library", ["movies", "tv"])
+def test_reencode_progress_matches_stream_and_paging(library, tmp_path, monkeypatch):
+    from web import shared_state
+    from web.routers.events import _compute_inflight
+
+    settings = SimpleNamespace(WATCH_FOLDER="", MEDIA_TEMP_FOLDER=str(tmp_path))
+    monkeypatch.setattr("transcodarr_core.config.get_media_paths",
+                        lambda: {"movies_watch": "movies", "tv_watch": "tv"})
+    cache = shared_state.get_media_cache()
+    for key in ("movies", "tv"):
+        monkeypatch.setitem(cache[key], "items", [{"path": f"/{key}/a.mkv", "status": "ready"}])
+    compute = shared_state.compute_movies_view if library == "movies" else shared_state.compute_tv_view
+    source = cache[library]["items"][0]
+    progress = tmp_path / "_reencode" / "job.progress.json"
+    progress.parent.mkdir()
+    progress.write_text(json.dumps({"source_file": source["path"], "progress": 42}))
+
+    rows, _ = compute(settings)
+    movies, tv = _compute_inflight(settings)
+    assert (movies, tv) == ((rows, []) if library == "movies" else ([], rows))
+    assert rows[0]["reencode_progress"] == 42
+    assert apply_filters(rows, status="processing") == (rows, 1)
+    assert source["status"] == "ready"
+
+    progress.unlink()
+    assert _compute_inflight(settings) == ([], [])
+    rows, _ = compute(settings)
+    assert apply_filters(rows, status="ready") == ([source], 1)
+    assert "reencode_progress" not in rows[0]
 
 
 # ── TranscodeJob batch_id ───────────────────────────────────────────────────
@@ -304,6 +337,24 @@ class TestApplyFiltersSorting:
     def test_sort_empty_string_ignored(self):
         result, _ = apply_filters(list(self.ITEMS), sort="", sort_order="asc")
         assert [r["title"] for r in result] == ["Zebra Movie", "Alpha Movie", "Middle Movie"]
+
+    def test_library_sort_applies_before_paging(self):
+        rows = [dict(status="processing", resolution="1920x1080", season=2, episode=1)
+                for _ in range(50)]
+        early = dict(status="ready", resolution="640x480", season=1, episode=10)
+        for field in ("status", "resolution", "episode"):
+            page, total = apply_filters(rows + [early], sort=field, page=1, page_size=50)
+            assert total == 51
+            assert page[0] == early
+            assert len(page) == 50
+
+    def test_filter_scope_matches_unpaged_results(self):
+        rows = [dict(title="Example", status="ready") for _ in range(50)]
+        match = dict(title="Another", path="/needle.mkv", status="pending")
+        rows.extend([match, dict(match, ignored=True)])
+        page, total = apply_filters(rows, q="needle", status="pending", page=1, page_size=50)
+        assert page == [match]
+        assert (page, total) == apply_filters(rows, q="needle", status="pending")
 
 
 # ── API-level batch endpoint tests ──────────────────────────────────────────

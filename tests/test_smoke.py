@@ -21,9 +21,16 @@ def test_app_creates_successfully(app):
 
 def test_ui_home(client):
     """GET / returns the main UI page."""
+    from web.app import _asset_version
+
     resp = client.get("/")
     assert resp.status_code == 200
     assert b"Transcodarr" in resp.content
+    assert 'id="view-movies"' in resp.text and 'id="view-tv"' in resp.text
+    for name in ("style.css", "ui.js"):
+        version = _asset_version(name)
+        assert version != "0"
+        assert f'/static/{name}?v={version}"' in resp.text
 
 
 # ── Health ───────────────────────────────────────────────────────────────────

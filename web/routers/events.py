@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from sse_starlette.sse import EventSourceResponse
 
 from web.shared_state import (
-    compute_movies_view, compute_tv_view, maybe_trigger_background_scan,
+    cached_outputs, maybe_trigger_background_scan,
     read_log_tail, is_running_lock,
     scan_pending_movies, scan_pending_tv,
     scan_processing_movies, scan_processing_tv,
@@ -79,28 +79,20 @@ async def events_status(request: Request):
     return EventSourceResponse(gen(), ping=PING_INTERVAL)
 
 
-def _compute_inflight_movies(s):
-    """Just the in-flight items: pending + processing + queued + re-encoding.
-    Bulk library is served via paginated REST, not this stream."""
+def _compute_inflight(s):
+    """Return only active, queued and pending rows for each library."""
     watch_root = Path(s.WATCH_FOLDER) if s.WATCH_FOLDER else None
     temp_root = Path(s.MEDIA_TEMP_FOLDER) if s.MEDIA_TEMP_FOLDER else None
-    items = []
+    progress = scan_reencode_progress(temp_root) if temp_root else {}
+    movies = cached_outputs("movies", progress, active_only=True)
+    tv = cached_outputs("tv", progress, active_only=True)
     if watch_root:
-        items += scan_pending_movies(watch_root, temp_root)
+        movies += scan_pending_movies(watch_root, temp_root)
+        tv += scan_pending_tv(watch_root, temp_root)
     if temp_root:
-        items += scan_processing_movies(temp_root, watch_root)
-    return items
-
-
-def _compute_inflight_tv(s):
-    watch_root = Path(s.WATCH_FOLDER) if s.WATCH_FOLDER else None
-    temp_root = Path(s.MEDIA_TEMP_FOLDER) if s.MEDIA_TEMP_FOLDER else None
-    items = []
-    if watch_root:
-        items += scan_pending_tv(watch_root, temp_root)
-    if temp_root:
-        items += scan_processing_tv(temp_root, watch_root)
-    return items
+        movies += scan_processing_movies(temp_root, watch_root)
+        tv += scan_processing_tv(temp_root, watch_root)
+    return movies, tv
 
 
 @router.get("/events/media")
@@ -130,8 +122,7 @@ async def events_media(request: Request):
             if await request.is_disconnected():
                 break
             try:
-                movies_items = await asyncio.to_thread(_compute_inflight_movies, s)
-                tv_items = await asyncio.to_thread(_compute_inflight_tv, s)
+                movies_items, tv_items = await asyncio.to_thread(_compute_inflight, s)
 
                 curr_movies = _index_by_path(movies_items)
                 curr_tv = _index_by_path(tv_items)

@@ -164,9 +164,9 @@ def _asset_version(name: str) -> str:
 def home(request: Request):
     s = request.app.state.settings
     return _templates.TemplateResponse(
-        "ui.html",
-        {
-            "request": request,
+        request=request,
+        name="ui.html",
+        context={
             "api_base": "/api",
             "css_version": _asset_version("style.css"),
             "js_version": _asset_version("ui.js"),

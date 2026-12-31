@@ -1,0 +1,39 @@
+{% macro icon(name) -%}
+<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-{{ name }}"/></svg>
+{%- endmacro %}
+{% macro symbols() %}
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" style="position:absolute">
+  {% for name, path in {
+    'menu':'M3 6h18M3 12h18M3 18h18',
+    'close':'M5 5l14 14M19 5L5 19',
+    'movies':'M3 9h18v11H3zM3 9L2 5l18-3 1 4zM7 5l2 3m4-4 2 3',
+    'tv':'M3 6h18v14H3zM8 2l4 4 4-4M8 10v6l5-3zM17 11v.1m0 4v.1',
+    'stats':'M2 12h5l3-9 4 18 3-9h5',
+    'logs':'M4 3h16v18H4zM8 8h8M8 12h8M8 16h5',
+    'settings':'M3 7h4m5 0h9M3 17h9m5 0h4M7 4h5v6H7zM12 14h5v6h-5z',
+    'search':'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6',
+    'filter':'M2 4h20l-8 9v6l-4 2v-8z',
+    'tiles':'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+    'table':'M3 4h18v16H3zM3 9h18M3 14h18M8 4v16',
+    'refresh':'M20 10a8 8 0 0 0-14-4L3 9M3 4v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5',
+    'up':'M12 20V4m-7 7 7-7 7 7',
+    'down':'M12 4v16m-7-7 7 7 7-7',
+    'right':'M4 12h16m-7-7 7 7-7 7',
+    'play':'M6 4v16l13-8z',
+    'stop':'M5 5h14v14H5z',
+    'check':'M4 12l5 5L20 6',
+    'add':'M4 12h16M12 4v16',
+    'ignore':'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM6 6l12 12',
+    'trash':'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
+    'warning':'M12 3 2 21h20zM12 9v5m0 3v.1',
+    'subs':'M2 5h20v14H2zM6 11h1m4 0h7M6 15h7m4 0h1',
+    'metadata':'M5 3h10l4 4v14H5zM14 3v5h5M9 12h6m-6 4h5',
+    'expand':'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6',
+    'queue':'M3 6h18M3 12h10m-10 6h8m5-6v8l6-4z',
+    'manual':'M4 19 14 9a5 5 0 0 1 6-6l-3 3 1 2 3-3a5 5 0 0 1-6 6L5 21z',
+    'auto':'M14 2 4 14h7l-1 8 10-12h-7z'
+  }.items() %}
+  <symbol id="i-{{ name }}" viewBox="0 0 24 24"><path d="{{ path }}"/></symbol>
+  {% endfor %}
+</svg>
+{% endmacro %}

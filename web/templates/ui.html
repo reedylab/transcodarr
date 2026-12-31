@@ -1,283 +1,187 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
+  <meta charset="UTF-8">
   <title>Transcodarr</title>
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <link rel="stylesheet" href="/static/style.css?v={{ css_version }}" />
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=2" />
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="/static/style.css?v={{ css_version }}">
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=2">
 </head>
-<body class="theme-dark">
-  <!-- Header -->
-  <header class="app-header">
+<body>
+  {% from 'icons.html' import icon, symbols %}
+  {{ symbols() }}
+  <a class="skip-link" href="#main">Skip to content</a>
+  <dialog class="sidebar" id="navigation" aria-label="Transcodarr navigation">
     <div class="brand">
-      <img src="/static/logo-dark.svg?v=2" alt="Transcodarr" class="brand-logo" />
+      <img class="brand-logo" src="/static/logo-dark.svg?v=2" alt="Transcodarr">
+      <button class="icon-button" id="menu-close" aria-label="Close navigation">{{ icon('close') }}</button>
     </div>
-    <div class="header-actions">
-      <div class="header-group" id="auto-group">
-        <span class="header-group-label">AUTO</span>
-        <span class="worker-pill" id="auto-workers" title="Auto workers">
-          <svg class="worker-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M9.5 1L4 9h4l-1.5 6L13 7H9z"/></svg>
-          <span id="auto-worker-count">0/0</span>
-        </span>
-        <span id="status-badge" class="badge badge-stopped">Stopped</span>
-        <button id="start-btn" class="btn btn-primary btn-sm-header">Start</button>
-        <button id="stop-btn" class="btn btn-sm-header">Stop</button>
-      </div>
-      <div class="header-group" id="manual-group">
-        <span class="header-group-label">MANUAL</span>
-        <span class="worker-pill" id="manual-workers" title="Manual workers">
-          <svg class="worker-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M6.1 9.9l-4.8 4.8c-.4.4-.4 1 0 1.4.4.4 1 .4 1.4 0l4.8-4.8M10.5 1.5l-2 2 4 4 2-2c1-1 1-2.6 0-3.6l-.4-.4c-1-1-2.6-1-3.6 0zM8.5 3.5l-5 5 4 4 5-5"/></svg>
-          <span id="manual-worker-count">0/0</span>
-        </span>
-        <span id="manual-badge" class="badge badge-off">Off</span>
-      </div>
-    </div>
-  </header>
+    <nav class="nav" aria-label="Main">
+      {% for group, links in [('Library', [('movies','Movies'),('tv','TV Shows')]),
+                              ('Operations', [('logs','Logs'),('stats','System'),('settings','Settings')])] %}
+      <h2>{{ group }}</h2>
+      {% for key, name in links %}
+      <button class="nav-item" data-view="{{ key }}" {% if key == 'movies' %}aria-current="page"{% endif %}>{{ icon(key) }}{{ name }}</button>
+      {% endfor %}
+      {% endfor %}
+    </nav>
+    <section class="worker-summary" aria-label="Workers">
+      <h2>Workers <small>Active / total</small></h2>
+      {% for kind, name in [('auto','Automatic'), ('manual','Manual')] %}
+      <fieldset>
+        <legend>{{ name }}</legend>
+        <span class="worker-count">{{ icon(kind) }}<strong id="{{ kind }}-worker-count">—</strong></span>
+        <span class="worker-state" id="{{ kind }}-state" role="status">Checking</span>
+      </fieldset>
+      {% endfor %}
+      <div class="worker-line">{{ icon('queue') }}Queued <span id="queue-count">—</span></div>
+    </section>
+  </dialog>
 
-  <!-- Shell -->
   <div class="app-shell">
-    <!-- Sidebar -->
-    <aside class="sidebar">
-      <nav class="nav">
-        <button class="nav-item active" data-view="media">
-          <span class="nav-ic">&#9654;</span> Media
-        </button>
-        <button class="nav-item" data-view="logs">
-          <span class="nav-ic">&#9776;</span> Logs
-        </button>
-        <button class="nav-item" data-view="stats">
-          <span class="nav-ic">&#9673;</span> System
-        </button>
-        <button class="nav-item nav-item-parent" data-view="settings">
-          <span class="nav-ic">&#9881;</span> Settings
-          <span class="nav-arrow">▾</span>
-        </button>
-        <div id="settings-subnav" class="nav-subnav">
-          <!-- Populated by JavaScript -->
+    <header class="app-header">
+      <button id="menu-open" class="icon-button" aria-label="Open navigation" aria-controls="navigation" aria-expanded="false">{{ icon('menu') }}</button>
+      <h1 id="page-title">Movies</h1>
+      <div class="header-actions">
+        <div class="worker-activity idle" role="status">
+          <span id="active-jobs">Checking</span><span id="queued-jobs"></span>
         </div>
-      </nav>
-
-      <div class="sidebar-info" id="sidebar-info">
+        <button id="start-btn" class="btn btn-primary" disabled>{{ icon('play') }}Start auto</button>
+        <button id="stop-btn" class="btn btn-danger" hidden>{{ icon('stop') }}Stop auto</button>
       </div>
-    </aside>
+    </header>
 
-    <!-- Main -->
-    <main class="content">
-      <!-- MEDIA -->
-      <section id="view-media" class="view visible">
-        <div class="tabs-row">
-          <div class="tabs">
-            <button class="tab active" data-tab="movies">Movies</button>
-            <button class="tab" data-tab="tv">TV Shows</button>
+    <main class="content" id="main" tabindex="-1">
+      {% for type, key, name in [('movie','movies','movies'), ('tv','tv','TV shows')] %}
+      <section id="view-{{ key }}" class="view media-view panel" data-type="{{ type }}" {% if type == 'tv' %}hidden{% endif %}>
+        <div class="media-tools">
+          <div class="search-field">{{ icon('search') }}
+            <input type="search" id="{{ type }}-search" aria-label="Search {{ name }}" placeholder="Search {{ name }}" autocomplete="off"><kbd>/</kbd>
           </div>
-          <div class="media-stats">
-            <span id="stats-total"></span>
+          <button class="btn filter-toggle" aria-expanded="false" aria-controls="{{ type }}-filters">{{ icon('filter') }}Filters<span></span></button>
+          <div id="{{ type }}-filters" class="table-filters">
+            <select id="{{ type }}-status-filter" aria-label="Filter by status">
+              {% for value,label in [('all','All statuses'),('ready','Ready'),('pending','Pending'),('processing','Processing'),('ignored','Ignored')] %}
+              <option value="{{ value }}">{{ label }}</option>
+              {% endfor %}
+            </select>
+            <select class="tile-sort-select" aria-label="Sort {{ name }}">
+              <option value="mtime:desc">Newest first</option>
+              <option value="mtime:asc">Oldest first</option>
+              {% for field,label in [('title','Title'),('year','Year')] if type == 'movie' %}
+              <option value="{{ field }}:asc">{{ label }} ascending</option>
+              <option value="{{ field }}:desc">{{ label }} descending</option>
+              {% endfor %}
+              {% for field,label in [('show','Series'),('episode','Episode')] if type == 'tv' %}
+              <option value="{{ field }}:asc">{{ label }} ascending</option>
+              <option value="{{ field }}:desc">{{ label }} descending</option>
+              {% endfor %}
+              {% for field,label in [('size_gb','Size'),('resolution','Resolution'),('status','Status')] %}
+              <option value="{{ field }}:desc">{{ label }} descending</option>
+              <option value="{{ field }}:asc">{{ label }} ascending</option>
+              {% endfor %}
+            </select>
+            <button class="btn reset-filters" hidden>{{ icon('close') }}Clear</button>
           </div>
+          <button id="refresh-{{ key }}" class="btn refresh" aria-label="Refresh {{ name }}" title="Refresh {{ name }}">{{ icon('refresh') }}</button>
         </div>
-
-        <div class="tabpanes">
-          <div id="tab-movies" class="tabpane visible">
-            <div class="panel">
-              <div class="panel-head">
-                <h3>Movies</h3>
-                <div class="table-filters" id="movie-filters">
-                  <input type="text" class="filter-search" id="movie-search"
-                         placeholder="Search titles..." autocomplete="off">
-                  <select class="filter-status" id="movie-status-filter">
-                    <option value="all">All</option>
-                    <option value="ready">Ready</option>
-                    <option value="pending">Pending</option>
-                    <option value="processing">Processing</option>
-                    <option value="ignored">Ignored</option>
-                  </select>
-                </div>
-                <div class="panel-actions">
-                  <div class="bulk-actions hidden" id="movie-bulk-actions">
-                    <span class="bulk-count" id="movie-bulk-count">0 selected</span>
-                    <button class="btn btn-sm btn-enrich bulk-enrich" data-type="movie">Get Metadata</button>
-                    <button class="btn btn-sm btn-transcode bulk-transcode" data-type="movie">Transcode</button>
-                    <button class="btn btn-sm btn-ignore bulk-ignore" data-type="movie">Ignore</button>
-                    <button class="btn btn-sm btn-stop bulk-delete" data-type="movie">Delete</button>
-                  </div>
-                  <select class="tile-sort-select hidden" data-sort-target="movie" title="Sort">
-                    <option value="mtime:desc">Newest</option>
-                    <option value="mtime:asc">Oldest</option>
-                    <option value="title:asc">Title A-Z</option>
-                    <option value="title:desc">Title Z-A</option>
-                    <option value="size_gb:desc">Largest</option>
-                    <option value="size_gb:asc">Smallest</option>
-                    <option value="year:desc">Year (new)</option>
-                    <option value="year:asc">Year (old)</option>
-                  </select>
-                  <div class="view-toggle-group" data-view-target="movie">
-                    <button class="view-toggle active" data-view="table" title="Table view" aria-label="Table view">&#9776;</button>
-                    <button class="view-toggle" data-view="tile" title="Tile view" aria-label="Tile view">&#9783;</button>
-                  </div>
-                  <button id="enrich-all-movies" class="btn btn-ghost">Enrich All</button>
-                  <button id="refresh-movies" class="btn btn-ghost">Refresh</button>
-                </div>
-              </div>
-              <div class="table-wrap" id="movies-table-wrap">
-                <table class="tbl">
-                  <thead id="movies-thead">
-                    <tr></tr>
-                  </thead>
-                  <tbody id="movies-body">
-                    <!-- filled by JS -->
-                  </tbody>
-                </table>
-              </div>
-              <div class="media-tile-grid hidden" id="movies-tile-grid">
-                <!-- filled by JS -->
-              </div>
-              <div class="paging-sentinel" data-paging-target="movie"></div>
-              <div class="select-all-matching-banner hidden" id="movie-select-all-banner">
-                <span class="banner-text"></span>
-                <button class="btn btn-sm btn-link" data-action="select-all-matching" data-target="movie">Select all matching</button>
-                <button class="btn btn-sm btn-link" data-action="clear-select-matching" data-target="movie">Clear</button>
-              </div>
-            </div>
+        <div class="media-toolbar">
+          <div class="view-toggle-group" role="group" aria-label="Layout">
+            <button class="view-toggle" data-view="table" aria-pressed="true">{{ icon('table') }}Table</button>
+            <button class="view-toggle" data-view="tile" aria-pressed="false">{{ icon('tiles') }}Tiles</button>
           </div>
-
-          <div id="tab-tv" class="tabpane">
-            <div class="panel">
-              <div class="panel-head">
-                <h3>TV Shows</h3>
-                <div class="table-filters" id="tv-filters">
-                  <input type="text" class="filter-search" id="tv-search"
-                         placeholder="Search titles..." autocomplete="off">
-                  <select class="filter-status" id="tv-status-filter">
-                    <option value="all">All</option>
-                    <option value="ready">Ready</option>
-                    <option value="pending">Pending</option>
-                    <option value="processing">Processing</option>
-                    <option value="ignored">Ignored</option>
-                  </select>
-                </div>
-                <div class="panel-actions">
-                  <div class="bulk-actions hidden" id="tv-bulk-actions">
-                    <span class="bulk-count" id="tv-bulk-count">0 selected</span>
-                    <button class="btn btn-sm btn-enrich bulk-enrich" data-type="tv">Get Metadata</button>
-                    <button class="btn btn-sm btn-transcode bulk-transcode" data-type="tv">Transcode</button>
-                    <button class="btn btn-sm btn-ignore bulk-ignore" data-type="tv">Ignore</button>
-                    <button class="btn btn-sm btn-stop bulk-delete" data-type="tv">Delete</button>
-                  </div>
-                  <select class="tile-sort-select hidden" data-sort-target="tv" title="Sort">
-                    <option value="mtime:desc">Newest</option>
-                    <option value="mtime:asc">Oldest</option>
-                    <option value="show:asc">Show A-Z</option>
-                    <option value="show:desc">Show Z-A</option>
-                    <option value="size_gb:desc">Largest</option>
-                    <option value="size_gb:asc">Smallest</option>
-                  </select>
-                  <div class="view-toggle-group" data-view-target="tv">
-                    <button class="view-toggle active" data-view="table" title="Table view" aria-label="Table view">&#9776;</button>
-                    <button class="view-toggle" data-view="tile" title="Tile view" aria-label="Tile view">&#9783;</button>
-                  </div>
-                  <button id="enrich-all-tv" class="btn btn-ghost">Enrich All</button>
-                  <button id="refresh-tv" class="btn btn-ghost">Refresh</button>
-                </div>
-              </div>
-              <div class="table-wrap" id="tv-table-wrap">
-                <table class="tbl">
-                  <thead id="tv-thead">
-                    <tr></tr>
-                  </thead>
-                  <tbody id="tv-body">
-                    <!-- filled by JS -->
-                  </tbody>
-                </table>
-              </div>
-              <div class="media-tile-grid hidden" id="tv-tile-grid">
-                <!-- filled by JS -->
-              </div>
-              <div class="paging-sentinel" data-paging-target="tv"></div>
-              <div class="select-all-matching-banner hidden" id="tv-select-all-banner">
-                <span class="banner-text"></span>
-                <button class="btn btn-sm btn-link" data-action="select-all-matching" data-target="tv">Select all matching</button>
-                <button class="btn btn-sm btn-link" data-action="clear-select-matching" data-target="tv">Clear</button>
-              </div>
+          <button id="enrich-all-{{ key }}" class="btn enrich-all" title="Refresh metadata for both libraries">{{ icon('metadata') }}Enrich all</button>
+          <span class="loaded-size"></span>
+        </div>
+        <div class="selection">
+          <label class="select-label"><input type="checkbox" class="select-all">Select loaded</label>
+          <span class="media-stats" role="status"></span>
+          <div class="bulk-actions" id="{{ type }}-bulk-actions" hidden>
+            <strong class="bulk-count" id="{{ type }}-bulk-count"></strong>
+            <button class="btn-link select-matching"></button>
+            <button class="btn-link clear-selection">Clear</button>
+            <div class="bulk-buttons">
+              <button class="btn bulk-enrich" data-action="enrich">Get metadata</button>
+              <button class="btn btn-primary bulk-transcode" data-action="transcode">Transcode</button>
+              <button class="btn bulk-ignore" data-action="ignore">Ignore</button>
+              <button class="btn btn-danger bulk-delete" data-action="delete">Delete</button>
             </div>
           </div>
         </div>
+        <div class="table-wrap" id="{{ key }}-table-wrap">
+          <table class="tbl" aria-label="{{ name }}">
+            <thead id="{{ key }}-thead"><tr>
+              <th colspan="2"></th>
+              {% set columns = [('title','Title'),('year','Year')] if type == 'movie' else [('show','Series'),('episode','Episode')] %}
+              {% for field,label in columns + [('resolution','Resolution'),('size_gb','Size'),('mtime','Changed'),('status','Status')] %}
+              <th scope="col"><button data-sort="{{ field }}">{{ label }}</button></th>
+              {% endfor %}
+              <th scope="col">Actions</th>
+            </tr></thead>
+            <tbody id="{{ key }}-body"></tbody>
+          </table>
+        </div>
+        <div class="media-tile-grid" id="{{ key }}-tile-grid" hidden></div>
+        <div class="list-state" role="status">Loading {{ name }}…</div>
+        <div class="paging-sentinel" data-paging-target="{{ type }}"></div>
+      </section>
+      {% endfor %}
+
+      <section id="view-logs" class="view panel" hidden>
+        <div class="panel-head">
+          <h2>Recent entries</h2>
+          <button id="clear-log" class="btn">Clear view</button>
+        </div>
+        <div class="log-container" tabindex="0" aria-label="Log entries"><pre id="log-output"></pre></div>
       </section>
 
-      <!-- LOGS -->
-      <section id="view-logs" class="view">
-        <div class="panel">
-          <div class="panel-head">
-            <h3>Recent Logs</h3>
-            <div class="panel-actions">
-              <button id="clear-log" class="btn btn-ghost">Clear View</button>
-            </div>
-          </div>
-          <div class="log-container">
-            <pre id="log-output"></pre>
-          </div>
-        </div>
-      </section>
-
-      <!-- SYSTEM STATS -->
-      <section id="view-stats" class="view">
+      <section id="view-stats" class="view" hidden>
         <div class="stats-grid">
-          <div class="stat-card">
-            <div class="stat-card-header"><h4>CPU</h4><span class="stat-live" id="cpu-live">--%</span></div>
-            <div class="stat-chart" id="cpu-chart"></div>
+          {% for key,title in [('cpu','CPU'),('ram','Memory'),('disk','Output storage')] %}
+          <div class="stat-card panel">
+            <div class="stat-card-header"><h2>{{ title }}</h2>
+              {% if key != 'disk' %}<button class="icon-button" data-chart="{{ key }}" aria-label="Expand {{ title }} chart">{{ icon('expand') }}</button>{% endif %}
+            </div>
+            <span class="stat-live" id="{{ key }}-live">Loading…</span>
+            <div class="stat-chart" id="{{ key }}-chart"></div>
           </div>
-          <div class="stat-card">
-            <div class="stat-card-header"><h4>Memory</h4><span class="stat-live" id="ram-live">--%</span></div>
-            <div class="stat-chart" id="ram-chart"></div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-card-header"><h4>Output Storage</h4><span class="stat-live" id="disk-live">--</span></div>
-            <div class="stat-chart" id="disk-chart"></div>
-          </div>
+          {% endfor %}
         </div>
         <div class="panel" id="storage-panel">
           <div class="panel-head">
-            <h3>Storage Over Time</h3>
-            <div class="panel-actions">
-              <select class="filter-status" id="storage-range">
-                <option value="7d">Last 7 days</option>
-                <option value="30d">Last 30 days</option>
-                <option value="90d">Last 90 days</option>
-                <option value="all" selected>All time</option>
-              </select>
-            </div>
+            <h2>Storage over time</h2>
+            <select id="storage-range" aria-label="Storage history range">
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+              <option value="90d">Last 90 days</option>
+              <option value="all" selected>All time</option>
+            </select>
+            <button class="icon-button" data-chart="storage" aria-label="Expand storage chart">{{ icon('expand') }}</button>
           </div>
           <div class="storage-chart-wrap" id="storage-chart"></div>
         </div>
       </section>
 
-      <!-- SETTINGS -->
-      <section id="view-settings" class="view">
-        <div class="settings-panel">
-          <div class="settings-main">
-            <div class="settings-header">
-              <h2 id="settings-section-title">Settings</h2>
-              <div class="settings-actions">
-                <span id="settings-status" class="settings-status"></span>
-                <button id="save-settings" type="button" class="btn btn-primary">Save</button>
-              </div>
-            </div>
-            <div id="settings-container" class="settings-content">
-              <!-- Populated by JavaScript -->
-            </div>
+      <section id="view-settings" class="view" hidden>
+        <nav id="settings-subnav" aria-label="Settings sections"></nav>
+        <div class="settings-panel panel">
+          <div class="settings-header">
+            <select id="settings-picker" aria-label="Settings section"></select>
+            <h2 id="settings-section-title">Settings</h2>
+            <span id="settings-status" class="settings-status" role="status"></span>
+            <button id="save-settings" class="btn btn-primary" disabled>Save</button>
           </div>
+          <div id="settings-container" class="settings-content"></div>
         </div>
       </section>
     </main>
   </div>
-
-  <!-- Media Detail Modal -->
-  <div id="media-modal" class="modal hidden">
-    <div class="modal-backdrop"></div>
+  <dialog id="media-modal" aria-labelledby="modal-title">
     <div class="modal-content">
-      <button class="modal-close">&times;</button>
+      <button class="modal-close icon-button" aria-label="Close details">{{ icon('close') }}</button>
       <div class="modal-body">
         <div class="modal-poster">
-          <img id="modal-poster-img" src="" alt="Poster">
+          {{ icon("movies") }}<img id="modal-poster-img" alt="">
         </div>
         <div class="modal-info">
           <h2 id="modal-title"></h2>
@@ -321,13 +225,11 @@
         </div>
       </div>
     </div>
-  </div>
-
-  <button id="scroll-top-btn" class="scroll-top-btn hidden" aria-label="Scroll to top" title="Scroll to top">&uarr;</button>
-
+  </dialog>
+  <button id="scroll-top-btn" class="icon-button" hidden aria-label="Scroll to top" title="Scroll to top">{{ icon('up') }}</button>
   <script>
-    window.API_BASE = "{{ api_base | default('/api') }}";
-    window.UI_BOOT  = {{ (ui_boot or {}) | tojson }};
+    window.API_BASE = {{ api_base | default('/api') | tojson }};
+    window.UI_BOOT = {{ (ui_boot or {}) | tojson }};
   </script>
   <script src="/static/ui.js?v={{ js_version }}"></script>
 </body>

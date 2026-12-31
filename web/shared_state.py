@@ -1438,27 +1438,38 @@ def background_scan(media_type: str, root: Path):
         _media_cache[media_type]["scanning"] = False
 
 
+def cached_outputs(media_type: str, progress: dict, *, active_only: bool = False) -> list[dict]:
+    """Overlay re-encodes without storing transient job state in the library cache."""
+    items = _media_cache[media_type]["items"]
+    if active_only and not progress:
+        return []
+    result = []
+    for item in items:
+        job = progress.get(item.get("path"))
+        if job:
+            result.append(dict(item, status="re-encoding", reencode_progress=job["progress"],
+                               reencode_elapsed_fmt=job.get("elapsed_fmt")))
+        elif not active_only:
+            # Older cache files can contain a snapshot of a finished re-encode.
+            if item.get("status") == "re-encoding":
+                item = dict(item, status="ready")
+                item.pop("reencode_progress", None)
+                item.pop("reencode_elapsed_fmt", None)
+            result.append(item)
+    return result
+
+
 def compute_movies_view(settings) -> tuple[list[dict], bool]:
     """Compose the movies view (items + scanning) the same way GET /api/media/movies does,
     but without query filters. Used by both the REST handler and the SSE producer."""
-    from transcodarr_core.config import get_media_paths
-    _mp = get_media_paths(settings)
     watch_root = Path(settings.WATCH_FOLDER) if settings.WATCH_FOLDER else None
     temp_root = Path(settings.MEDIA_TEMP_FOLDER) if settings.MEDIA_TEMP_FOLDER else None
 
     if not _media_cache["movies"]["items"]:
         load_cache("movies")
 
-    items = list(_media_cache["movies"]["items"])
-
-    reencode_map = scan_reencode_progress(temp_root) if temp_root else {}
-    if reencode_map:
-        for item in items:
-            re_info = reencode_map.get(item.get("path"))
-            if re_info:
-                item["reencode_progress"] = re_info["progress"]
-                item["reencode_elapsed_fmt"] = re_info.get("elapsed_fmt")
-                item["status"] = "re-encoding"
+    progress = scan_reencode_progress(temp_root) if temp_root else {}
+    items = cached_outputs("movies", progress)
 
     if watch_root:
         items = scan_pending_movies(watch_root, temp_root) + items
@@ -1470,24 +1481,14 @@ def compute_movies_view(settings) -> tuple[list[dict], bool]:
 
 def compute_tv_view(settings) -> tuple[list[dict], bool]:
     """Compose the TV view the same way GET /api/media/tv does, without filters."""
-    from transcodarr_core.config import get_media_paths
-    _mp = get_media_paths(settings)
     watch_root = Path(settings.WATCH_FOLDER) if settings.WATCH_FOLDER else None
     temp_root = Path(settings.MEDIA_TEMP_FOLDER) if settings.MEDIA_TEMP_FOLDER else None
 
     if not _media_cache["tv"]["items"]:
         load_cache("tv")
 
-    items = list(_media_cache["tv"]["items"])
-
-    reencode_map = scan_reencode_progress(temp_root) if temp_root else {}
-    if reencode_map:
-        for item in items:
-            re_info = reencode_map.get(item.get("path"))
-            if re_info:
-                item["reencode_progress"] = re_info["progress"]
-                item["reencode_elapsed_fmt"] = re_info.get("elapsed_fmt")
-                item["status"] = "re-encoding"
+    progress = scan_reencode_progress(temp_root) if temp_root else {}
+    items = cached_outputs("tv", progress)
 
     if watch_root:
         items = scan_pending_tv(watch_root, temp_root) + items
@@ -1537,11 +1538,30 @@ def read_log_tail(log_path: str, pos: int = 0, inode: str | None = None) -> dict
     return {"text": text, "pos": new_pos, "inode": inode_token, "reset": reset}
 
 
-_SORT_FIELDS = {"mtime", "size_gb", "title", "year", "show", "season", "episode"}
+_SORT_FIELDS = {"mtime", "size_gb", "title", "year", "show", "season", "episode", "resolution", "status"}
+
+
+def _media_sort_value(item: dict, field: str):
+    """Use the same ordering for the whole library before slicing pages."""
+    value = item.get(field)
+    if field == "status":
+        if value == "pending" and item.get("ignored"):
+            return 1
+        return {"pending": 2, "queued": 3, "re-encoding": 4, "processing": 5}.get(value, 0)
+    if field == "resolution":
+        match = re.search(r"\d+x(\d+)", value or "")
+        return int(match[1]) if match else 0
+    if field in ("title", "show"):
+        return (value or "").casefold()
+    if field == "episode":
+        return (int(item.get("season") or 0), int(value or 0))
+    if field in ("year", "season"):
+        return int(value) if str(value).isdigit() else 0
+    return value
 
 
 def status_key(item: dict) -> str:
-    """Mirror of _statusKey() in ui.js — collapses raw status into UI-facing buckets."""
+    """Collapse raw status into UI-facing buckets."""
     s = item.get("status")
     if s in ("processing", "queued", "re-encoding"):
         return "processing"
@@ -1577,7 +1597,7 @@ def apply_filters(
 
     if sort and sort in _SORT_FIELDS:
         reverse = sort_order.lower() == "desc"
-        items = sorted(items, key=lambda d: (d.get(sort) is None, d.get(sort, "")), reverse=reverse)
+        items = sorted(items, key=lambda d: (d.get(sort) is None, _media_sort_value(d, sort)), reverse=reverse)
 
     total = len(items)
 

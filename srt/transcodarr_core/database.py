@@ -142,7 +142,7 @@ def _ensure_initialized():
                 logging.info("[DATABASE] Schema created successfully")
             else:
                 logging.info("[DATABASE] Schema already exists, checking for migrations...")
-                _run_migrations(conn)
+            _run_migrations(conn)
 
             cursor.close()
             conn.commit()
@@ -243,7 +243,8 @@ def _run_migrations(conn):
             WHERE table_name = 'encoding_presets'
         )
     """)
-    if not cursor.fetchone()[0]:
+    created_presets = not cursor.fetchone()[0]
+    if created_presets:
         logging.info("[DATABASE] Migration: Creating encoding_presets table...")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS encoding_presets (
@@ -256,7 +257,6 @@ def _run_migrations(conn):
             )
         """)
         logging.info("[DATABASE] Migration: encoding_presets table created")
-        _seed_default_presets(cursor)
 
     # Migration: Add auto_rules column to encoding_presets if missing
     cursor.execute("""
@@ -270,11 +270,12 @@ def _run_migrations(conn):
         cursor.execute("ALTER TABLE encoding_presets ADD COLUMN auto_rules JSONB DEFAULT NULL")
         logging.info("[DATABASE] Migration: auto_rules column added")
 
-    # Migration: Seed Auto preset if missing
-    cursor.execute("SELECT id FROM encoding_presets WHERE name = 'Auto'")
-    if not cursor.fetchone():
-        logging.info("[DATABASE] Migration: Seeding Auto preset...")
-        _seed_auto_preset(cursor)
+    # New tables get Auto after its standard preset targets exist.
+    if not created_presets:
+        cursor.execute("SELECT id FROM encoding_presets WHERE name = 'Auto'")
+        if not cursor.fetchone():
+            logging.info("[DATABASE] Migration: Seeding Auto preset...")
+            _seed_auto_preset(cursor)
 
     # Migration: Rename X264_THREADS → ENCODER_THREADS (threads now apply to all codecs).
     # Idempotent: only runs if the old row exists and the new one doesn't.
@@ -334,9 +335,12 @@ def _run_migrations(conn):
     # only runs on an empty table, so existing installs get their hardware presets
     # here. Additive; skipped on GPU-less hosts (a dead vendor preset is worse than
     # none).
-    _added = _ensure_hardware_presets(cursor)
-    if _added:
-        logging.info("[DATABASE] Migration: Added %d hardware preset(s)", _added)
+    if created_presets:
+        _seed_default_presets(cursor)  # Also seeds hardware presets and Auto.
+    else:
+        _added = _ensure_hardware_presets(cursor)
+        if _added:
+            logging.info("[DATABASE] Migration: Added %d hardware preset(s)", _added)
 
     cursor.close()
     conn.commit()

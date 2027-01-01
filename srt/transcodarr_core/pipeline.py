@@ -578,16 +578,17 @@ def transcode_file(file_path: str, settings: Settings):
 
         os.makedirs(temp_dir, exist_ok=True)
 
+        container = s.TARGET_CONTAINER or ".mp4"
+        keep_mkv = str(file_path).lower().endswith(".mkv") and container.lower() == ".mkv"
+
         # Copy source video to temp for re-encode so OUTPUT stays clean
         if is_reencode:
             temp_source = os.path.join(temp_dir, os.path.basename(file_path))
-            if not os.path.exists(temp_source):
-                logging.info("[RE-ENCODE] Copying source to temp: %s -> %s", file_path, temp_source)
-                shutil.copy2(file_path, temp_source)
+            logging.info("[RE-ENCODE] Copying source to temp: %s -> %s", file_path, temp_source)
+            shutil.copy2(file_path, temp_source)
         else:
             temp_source = None
 
-        container     = s.TARGET_CONTAINER or ".mp4"
         tmp_path      = os.path.join(temp_dir, base_name + ".tmp" + container)
         progress_file = os.path.join(temp_dir, base_name + ".progress.json")
         final_path    = os.path.join(output_dir, base_name + container)
@@ -671,7 +672,11 @@ def transcode_file(file_path: str, settings: Settings):
             from .config import get_setting
             _req_val = (settings_override or {}).get("REQUIRE_SUBTITLES") or get_setting("REQUIRE_SUBTITLES", "true")
             require_subs = str(_req_val).lower() == "true"
-            if require_subs:
+            embedded = any(row.get("codec_type") == "subtitle"
+                           for row in ffprobe_json(file_path).get("streams", []))
+            if embedded:
+                logging.info("[SUBPICK] Retaining embedded subtitles.")
+            elif require_subs:
                 if not is_reencode:
                     with contextlib.suppress(Exception):
                         with open(sentinel_path, "w") as f:
@@ -711,6 +716,18 @@ def transcode_file(file_path: str, settings: Settings):
         if not verify_output(ffmpeg_input, tmp_path, chosen_srt, require_subs=bool(chosen_srt)):
             logging.warning("[FINALIZE] Verification failed; keeping source and leaving tmp for inspection.")
             return
+
+        if keep_mkv:
+            from .ffmpeg.transcode import verify_mkv_output
+            if not verify_mkv_output(file_path, tmp_path, chosen_srt, settings_override):
+                logging.warning("[VERIFY] MKV tracks changed. Keeping source and sidecars.")
+                return
+
+        else:
+            from .ffmpeg.transcode import verify_portable_output
+            if not verify_portable_output(file_path, tmp_path, chosen_srt, settings_override):
+                logging.warning("[VERIFY] Conversion lost tracks. Keeping source and sidecars.")
+                return
 
         # ---------- promote to output ----------
         # Copy to staging file on destination FS, then atomic rename in-place
@@ -869,6 +886,7 @@ def transcode_file(file_path: str, settings: Settings):
                                 logging.info(f"[SONARR] Deleted episode file record for: {file_path}")
                             else:
                                 logging.warning(f"[SONARR] Failed to delete episode file record: {file_path}")
+                                return
 
                             if is_last_episode:
                                 logging.info(f"[SONARR] Last episode of ended series - updating path to output")
@@ -877,13 +895,17 @@ def transcode_file(file_path: str, settings: Settings):
                                     logging.info(f"[SONARR] Series path updated to output: {final_path}")
                                 else:
                                     logging.warning(f"[SONARR] Failed to update series path")
+                                    return
                         else:
                             logging.warning(f"[SONARR] Could not get series status for: {file_path}")
+                            return
 
                         logging.info("[CLEANUP] Removing source episode file.")
                         with contextlib.suppress(Exception):
                             os.remove(file_path)
                             logging.info(f"[CLEANUP] Removed source file: {file_path}")
+                        if os.path.exists(file_path):
+                            return
                         meta_file = Path(file_path).with_suffix(".meta.json")
                         if meta_file.exists():
                             with contextlib.suppress(Exception):

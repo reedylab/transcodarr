@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.3.2 (2027-01-02)
+
+Transcodarr now keeps multiple audio and subtitle tracks during transcoding.
+
+### Fixed
+- Preserve every audio track when copying or re-encoding audio, including stereo tracks.
+- Keep supported PGS, ASS and SRT subtitles, track languages, titles, flags and attachments when converting MKV to MKV.
+- Find text subtitles even when the first subtitle track is image-based. Keep the source file intact during extraction.
+- Check the output before replacing the original. If a container cannot preserve the tracks, such as PGS in MP4, keep the original.
+
+### Verification
+- Eight new regression cases and the full test suite passed.
+- Generated media checks covered audio copy and re-encoding, subtitles and protection against missing or damaged output.
+
+See #8 and PR #9.
+
 ## v1.3.1 (2026-12-24)
 
 Transcodarr can now recover when the default speech detector misses vocals in music-heavy audio. If a title was previously skipped for missing subtitles, retry it after upgrading.

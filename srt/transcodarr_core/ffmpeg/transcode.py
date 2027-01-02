@@ -459,6 +459,25 @@ def _audio_encoder_args(codec: str, bitrate: str, channels: str) -> list[str]:
     return args
 
 
+def _settings_reader(overrides):
+    def read(key, default):
+        if overrides and key in overrides:
+            return overrides[key]
+        return get_setting(key, default)
+    return read
+
+
+def _audio_output_args(read, preserve_layout):
+    if read("AUDIO_STREAM_MODE", "encode") == "copy":
+        return ["-c:a", "copy"]
+    args = []
+    if read("TARGET_AUDIO_NORMALIZE", "true").lower() != "false":
+        args += ["-af", "loudnorm=I=-14:TP=-1:LRA=11"]
+    channels = "" if preserve_layout else read("TARGET_AUDIO_CHANNELS", "6")
+    return args + _audio_encoder_args(read("TARGET_AUDIO_CODEC", "aac"),
+                                      read("TARGET_AUDIO_BITRATE", "448k"), channels)
+
+
 def _resolve_hdr_action(hdr_mode: str, video_codec: str) -> str:
     """Return 'tonemap', 'passthrough', or 'none'.
 
@@ -474,9 +493,206 @@ def _resolve_hdr_action(hdr_mode: str, video_codec: str) -> str:
         return "passthrough"
     return "tonemap" if codec == "h264" else "passthrough"
 
+def _mkv_streams(path):
+    """Only claim preservation for the simple MKV layout we can verify."""
+    streams = ffprobe_json(path).get("streams", [])
+    if (sum(s["codec_type"] == "video" for s in streams) != 1
+            or not any(s["codec_type"] == "audio" for s in streams)
+            or any(s["codec_type"] not in ("video", "audio", "subtitle", "attachment")
+                   or (s["codec_type"] == "subtitle" and s["codec_name"] not in ("subrip", "ass", "hdmv_pgs_subtitle"))
+                   for s in streams)):
+        raise ValueError("Unsupported MKV tracks or failed probe. Keeping the source.")
+    return [s for kind in ("audio", "subtitle") for s in streams if s["codec_type"] == kind]
+
+
+def _srt_digest(path, index):
+    # Compare normalized cues including timing. A different aligned subtitle
+    # is an addition, never a replacement for an embedded track.
+    import hashlib
+    import tempfile
+    with tempfile.TemporaryFile() as cues:
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-copyts", "-i", path,
+                        "-map", f"0:s:{index}", "-f", "srt", "-"],
+                       stdout=cues, check=True, timeout=120)
+        if not cues.tell():
+            raise ValueError("Missing subtitle cues")
+        cues.seek(0)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: cues.read(65536), b""):
+            digest.update(chunk)
+        return digest.digest()
+
+
+def _extra_srt(path, streams, chosen):
+    if not chosen:
+        return False
+    selected = _srt_digest(chosen, 0)
+    embedded = [s for s in streams if s["codec_type"] == "subtitle"]
+    return all(_srt_digest(path, i) != selected for i, s in enumerate(embedded)
+               if s["codec_name"] != "hdmv_pgs_subtitle")
+
+
+def _dispositions(stream):
+    return sorted(flag for flag, value in stream["disposition"].items() if value)
+
+
+def _mkv_maps(path, streams, chosen):
+    args = ["-copyts", "-xerror"]
+    # A command preview with no input file cannot inspect tags or deduplicate cues.
+    extra = bool(chosen) if streams is None else _extra_srt(path, streams, chosen)
+    if extra:
+        args += ["-i", chosen]
+    args += ["-map", "0:v:0", "-map", "0:a", "-map", "0:s?", "-c:s", "srt"]
+    for i, stream in enumerate(streams or (), 1):
+        if stream["codec_type"] == "subtitle":
+            # Keep graphics, styling and text in their native formats.
+            args += [f"-c:{i}", "copy"]
+        # Output stream zero is video. Preserve per-track identity explicitly
+        # even though global metadata copying is disabled.
+        for tag in ("language", "title"):
+            value = stream.get("tags", {}).get(tag)
+            if value:
+                args += [f"-metadata:s:{i}", f"{tag}={value}"]
+        args += [f"-disposition:{i}", "+".join(_dispositions(stream)) or "0"]
+    if extra:
+        args += ["-map", "1:s:0"]
+        if streams is not None:
+            args += [f"-disposition:{len(streams)+1}", "0"]
+    # Map attached fonts last, so the extra sidecar index is unchanged.
+    args += ["-map", "0:t?", "-c:t", "copy"]
+    if streams is not None:
+        attachments = [s for s in ffprobe_json(path)["streams"] if s["codec_type"] == "attachment"]
+        for i, att in enumerate(attachments):
+            for tag in ("filename", "mimetype"):
+                args += [f"-metadata:s:t:{i}", f"{tag}={att['tags'][tag]}"]
+    return args
+
+
+def _styles(path):
+    rows = json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_data_hash", "sha256",
+         "-of", "json", path], timeout=60))["streams"]
+    values = []
+    for s in rows:
+        if s["codec_type"] == "attachment" or s.get("codec_name") == "ass":
+            tags = s.get("tags", {})
+            values.append((s["codec_type"], s["extradata_hash"],
+                           tags.get("filename"), tags.get("mimetype")))
+    return values
+
+
+def _track_hashes(path, maps, audio_args=()):
+    # Hash each compressed stream separately. A repeated dub with the right
+    # tags and channel count must still fail before the input is removed.
+    import hashlib
+    import re
+    output = subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-copyts", "-i", path,
+         *maps, "-c", "copy", *audio_args, "-f", "streamhash", "-hash", "sha256", "-"],
+        text=True, timeout=900)
+    tracks = []
+    for i, line in enumerate(output.splitlines()):
+        match = re.fullmatch(fr"{i},([as]),SHA256=([a-f0-9]{{64}})", line)
+        if not match or match[2] == hashlib.sha256(b"").hexdigest():
+            raise ValueError("Missing MKV packet data")
+        tracks.append(match.groups())
+    return tracks
+
+
+def _portable_maps(path, sidecar):
+    streams = ffprobe_json(path)["streams"]
+    if any(s["codec_type"] not in ("video", "audio", "subtitle") or
+           (s["codec_type"] == "subtitle" and s["codec_name"] not in ("mov_text", "subrip"))
+           for s in streams) or sum(s["codec_type"] == "video" for s in streams) != 1:
+        raise ValueError("Cannot preserve these tracks in this container. Try MKV.")
+    args = ["-copyts", "-xerror"]
+    extra = _extra_srt(path, streams, sidecar)
+    if extra:
+        args += ["-sub_charenc", "UTF-8", "-i", sidecar]
+    args += ["-map", "0:v:0", "-map", "0:a", "-map", "0:s?"]
+    for kind, spec in (("audio", "a"), ("subtitle", "s")):
+        rows = [s for s in streams if s["codec_type"] == kind]
+        for i, stream in enumerate(rows):
+            lang = stream.get("tags", {}).get("language", "und")
+            args += [f"-metadata:s:{spec}:{i}", f"language={lang}",
+                     f"-disposition:{spec}:{i}", "+".join(_dispositions(stream)) or "0"]
+    if extra:
+        args += ["-map", "1:s:0"]
+    return args
+
+
+def verify_portable_output(source, output, chosen, settings):
+    def tracks(path, kind):
+        return [s for s in ffprobe_json(path)["streams"] if s["codec_type"] == kind]
+
+    def identity(stream):
+        return (stream.get("channels"), stream.get("channel_layout"),
+                stream.get("tags", {}).get("language", "und"), _dispositions(stream))
+
+    args = _audio_output_args(_settings_reader(settings), preserve_layout=True)
+    audio = tracks(source, "audio")
+    if not audio or list(map(identity, audio)) != list(map(identity, tracks(output, "audio"))):
+        return False
+    mapping = ["-map", "0:a"]
+    reference_args = () if args == ["-c:a", "copy"] else [*args, "-flags:a", "+global_header"]
+    if _track_hashes(source, mapping, reference_args) != _track_hashes(output, mapping):
+        return False
+    subs, result = tracks(source, "subtitle"), tracks(output, "subtitle")
+    extra = _extra_srt(source, subs, chosen)
+    if len(result) != len(subs) + int(extra):
+        return False
+    for i, sub in enumerate(subs):
+        if identity(sub) != identity(result[i]) or _srt_digest(source, i) != _srt_digest(output, i):
+            return False
+    return not extra or _srt_digest(chosen, 0) == _srt_digest(output, len(subs))
+
+
+def verify_mkv_copy(source, output, chosen):
+    return verify_mkv_output(source, output, chosen, {"AUDIO_STREAM_MODE": "copy"})
+
+
+def verify_mkv_output(source, output, chosen, settings_override=None):
+    audio_args = _audio_output_args(_settings_reader(settings_override), preserve_layout=True)
+    copying = audio_args == ["-c:a", "copy"]
+    before, after = _mkv_streams(source), _mkv_streams(output)
+    extra = _extra_srt(source, before, chosen)
+    if len(after) != len(before) + int(extra):
+        return False
+
+    def identity(stream):
+        tags = stream.get("tags", {})
+        audio = stream["codec_type"] == "audio"
+        codec = stream["codec_name"] if copying or not audio else None
+        return (stream["codec_type"], codec, stream["channels"] if audio else None,
+                stream.get("channel_layout"),
+                tags.get("language", "und"), tags.get("title"), _dispositions(stream))
+
+    if any(identity(a) != identity(b) for a, b in zip(before, after)):
+        return False
+    maps = ["-map", "0:a", "-map", "0:s?"]
+    # Independently encode each mapped source track with the same audio settings
+    # and Matroska's global-header convention. Compare against packets actually muxed.
+    reference_args = () if copying else [*audio_args, "-flags:a", "+global_header"]
+    expected = _track_hashes(source, maps, reference_args)
+    if len(expected) != len(before):
+        return False
+    subtitle_count = sum(s["codec_type"] == "subtitle" for s in before)
+    if _styles(source) != _styles(output):
+        return False
+    for i, sub in enumerate(before[len(before)-subtitle_count:]):
+        if sub["codec_name"] != "hdmv_pgs_subtitle" and _srt_digest(source, i) != _srt_digest(output, i):
+            return False
+    if extra:
+        if (after[-1]["codec_type"] != "subtitle" or _dispositions(after[-1])
+                or _srt_digest(chosen, 0) != _srt_digest(output, subtitle_count)):
+            return False
+        expected += _track_hashes(chosen, ["-map", "0:s:0"])
+    return len(expected) == len(after) and expected == _track_hashes(output, maps)
+
+
 def build_ffmpeg_cmd(file_path: str, srt_path: str, out_temp: str, settings=None,
                      settings_override: dict | None = None,
-                     backend: str | None = None) -> list[str]:
+                     backend: str | None = None, *, strict_mkv: bool = False) -> list[str]:
     """Assemble the ffmpeg command.
 
     `backend` selects the video encode backend ("software", "qsv", "vaapi",
@@ -484,10 +700,7 @@ def build_ffmpeg_cmd(file_path: str, srt_path: str, out_temp: str, settings=None
     validated against this node's detected capabilities and silently degrades to
     software, so callers can ask for hardware without handling absence.
     """
-    def _get(key, default):
-        if settings_override and key in settings_override:
-            return settings_override[key]
-        return get_setting(key, default)
+    _get = _settings_reader(settings_override)
 
     ffmpeg_threads = _get("FFMPEG_THREADS", "1")
     # ENCODER_THREADS supersedes the legacy X264_THREADS. For override dicts
@@ -503,20 +716,16 @@ def build_ffmpeg_cmd(file_path: str, srt_path: str, out_temp: str, settings=None
 
     # Read encoding settings (override -> DB -> env -> defaults)
     video_codec = _get("TARGET_VIDEO_CODEC", "h264")
-    audio_codec = _get("TARGET_AUDIO_CODEC", "aac")
     resolution = _get("TARGET_RESOLUTION", "1920x1080")
     preset = _get("TARGET_PRESET", "fast")
     profile = _get("TARGET_PROFILE", "high")
-    audio_bitrate = _get("TARGET_AUDIO_BITRATE", "448k")
-    audio_channels = _get("TARGET_AUDIO_CHANNELS", "6")
     crf = _get("TARGET_CRF", "")
-    normalize = _get("TARGET_AUDIO_NORMALIZE", "true")
     hdr_mode = _get("TARGET_HDR_MODE", "auto")
     video_mode = _get("VIDEO_STREAM_MODE", "encode")
-    audio_mode = _get("AUDIO_STREAM_MODE", "encode")
 
-    # Sanitize the SRT for mov_text robustness (if provided)
-    srt_safe = sanitize_for_movtext(srt_path) if srt_path else None
+    keep_mkv = (str(file_path).lower().endswith(".mkv")
+                and str(out_temp).lower().endswith(".mkv"))
+    srt_safe = sanitize_for_movtext(srt_path) if srt_path and not keep_mkv else None
 
     # Probe and pick the backend before assembling the command: hardware device
     # init has to sit ahead of -i. Only relevant when we're actually encoding.
@@ -558,14 +767,17 @@ def build_ffmpeg_cmd(file_path: str, srt_path: str, out_temp: str, settings=None
         _tm_dev = _tonemap_device_args(tonemap_method, hw_device)
         cmd += _tm_dev if _tm_dev else _hw_device_args(enc_backend, hw_device)
     cmd += ["-i", file_path]
-    if srt_safe:
-        cmd += ["-sub_charenc", "UTF-8", "-i", srt_safe]
-    cmd += [
-        "-map", "0:v:0",
-        "-map", "0:a:0?",
-    ]
-    if srt_safe:
-        cmd += ["-map", "1:0"]
+    if keep_mkv:
+        streams = _mkv_streams(file_path) if strict_mkv or os.path.exists(file_path) else None
+        cmd += _mkv_maps(file_path, streams, srt_path)
+    elif strict_mkv or os.path.exists(file_path):
+        cmd += _portable_maps(file_path, srt_safe)
+    else:
+        if srt_safe:
+            cmd += ["-sub_charenc", "UTF-8", "-i", srt_safe]
+        cmd += ["-map", "0:v:0", "-map", "0:a?"]
+        if srt_safe:
+            cmd += ["-map", "1:0"]
     if video_mode == "copy":
         cmd += ["-c:v", "copy"]
     elif full_gpu:
@@ -662,20 +874,14 @@ def build_ffmpeg_cmd(file_path: str, srt_path: str, out_temp: str, settings=None
                 "-colorspace", "bt2020nc",
             ]
 
-    if audio_mode == "copy":
-        cmd += ["-c:a", "copy"]
-    else:
-        # Audio normalization
-        if normalize.lower() != "false":
-            cmd += ["-af", "loudnorm=I=-14:TP=-1:LRA=11"]
-        cmd += _audio_encoder_args(audio_codec, audio_bitrate, audio_channels)
+    cmd += _audio_output_args(_get, preserve_layout=True)
     # Decide container-sensitive flags off the actual output extension, not the
     # user setting — the fallback path writes to a forced .mp4 temp regardless.
     out_ext = os.path.splitext(out_temp)[1].lower()
-    if srt_safe:
+    if not keep_mkv:
         # mov_text is MP4-only. MKV uses srt natively.
         sub_codec = "mov_text" if out_ext == ".mp4" else "srt"
-        cmd += ["-c:s", sub_codec, "-metadata:s:s:0", "language=eng"]
+        cmd += ["-c:s", sub_codec]
     cmd += [
         "-map_metadata", "-1",
         "-map_chapters", "-1",
@@ -687,7 +893,7 @@ def build_ffmpeg_cmd(file_path: str, srt_path: str, out_temp: str, settings=None
         "-fflags", "+genpts",
         "-max_muxing_queue_size", "4096",
         "-max_interleave_delta", "0",  # helps with odd interleaving
-        "-avoid_negative_ts", "make_zero",  # safer timestamps
+        "-avoid_negative_ts", "disabled",
         out_temp
     ]
 
@@ -701,9 +907,9 @@ def build_sub_copy_mux_cmd(video_no_subs: str, srt_path: str, out_with_subs: str
         "ffmpeg","-y", "-threads", ffmpeg_threads,"-loglevel","error",
         "-i", video_no_subs,
         "-sub_charenc","UTF-8","-i", srt_safe,
-        "-map","0:v:0","-map","0:a:0?","-map","1:0",
-        "-c","copy","-c:s","mov_text","-metadata:s:s:0","language=eng",
-        "-map_metadata","-1","-map_chapters","-1","-movflags","+faststart",
+        "-map","0:v:0","-map","0:a?","-map","0:s?","-map","1:0",
+        "-c","copy","-c:s","mov_text",
+        "-map_chapters","-1","-movflags","+faststart",
         "-max_muxing_queue_size","4096",
         "-max_interleave_delta", "0",  # helps with odd interleaving
         "-avoid_negative_ts", "make_zero",  # safer timestamps
@@ -822,7 +1028,8 @@ def run_ffmpeg(file_path: str, srt_path: str, out_path: str, base_name: str, s: 
     # 1) Combined encode (v+a+s)
     try:
         logging.info(f"[SUBS] Trying standard trancode with subs.")
-        cmd = build_ffmpeg_cmd(file_path, srt_path, out_path, s, settings_override=settings_override)
+        cmd = build_ffmpeg_cmd(file_path, srt_path, out_path, s,
+                               settings_override=settings_override, strict_mkv=True)
         # Hardware commands hold a global slot so the auto and manual pools can't
         # jointly exceed the GPU's session ceiling; software passes straight through.
         with hw_slot(cmd):
@@ -832,6 +1039,9 @@ def run_ffmpeg(file_path: str, srt_path: str, out_path: str, base_name: str, s: 
         return
     except Exception as e:
         logging.error(f"[FFMPEG] Combined encode failed: {e}")
+        if str(file_path).lower().endswith(".mkv") and str(out_path).lower().endswith(".mkv"):
+            # The MP4 fallback cannot carry native MKV tracks.
+            raise
 
     # 2) Fallback: transcode video+audio without subs, then mux subs separately
     tmp_no_subs = out_path + ".nosubs.mp4"

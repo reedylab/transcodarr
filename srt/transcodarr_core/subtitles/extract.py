@@ -2,65 +2,43 @@ from __future__ import annotations
 import os, subprocess, logging
 
 def strip_image_based_subs(file_path):
-    """
-    Remove all subtitle streams (e.g., PGS image-based) from the file
-    so Bazarr thinks it has no subtitles.
-    """
-    try:
-        base_name = os.path.splitext(file_path)[0]
-        temp_path = base_name + "_nosubs" + os.path.splitext(file_path)[1]
-
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", file_path,
-            "-map", "0:v",  # keep all video
-            "-map", "0:a",  # keep all audio
-            "-c", "copy",
-            temp_path
-        ]
-
-        logging.info(f"Stripping subtitles from: {file_path}")
-        subprocess.run(cmd, check=True)
-
-        # Replace original file
-        os.replace(temp_path, file_path)
-        logging.info(f"Subtitles removed. File updated in place: {file_path}")
-        return True
-    except subprocess.CalledProcessError as e:
-        logging.error(f"Failed to strip subtitles from {file_path}: {e}")
-        return False
+    """Compatibility helper: leave the source intact and report no removal."""
+    logging.info(f"Leaving embedded subtitles intact: {file_path}")
+    return False
 
 def extract_embedded_subtitles(file_path):
-    """Extract the first embedded subtitle stream to SRT if it's text-based."""
+    """Reuse an existing SRT or extract the first supported text subtitle."""
     try:
         base_name = os.path.splitext(file_path)[0]
         srt_output = base_name + ".srt"
 
-        # Get codec type for first subtitle
+        if os.path.isfile(srt_output):
+            return srt_output
+        if os.path.lexists(srt_output):
+            return None
+
         probe = subprocess.run([
             "ffprobe", "-v", "error",
-            "-select_streams", "s:0",
+            "-select_streams", "s",
             "-show_entries", "stream=codec_name",
             "-of", "csv=p=0", file_path
         ], capture_output=True, text=True)
 
-        codec = probe.stdout.strip()
-        if not codec:
-            logging.info(f"No embedded subtitle stream found in: {file_path}")
+        if probe.returncode != 0:
+            logging.warning(f"Subtitle probe failed for: {file_path}")
             return None
 
-        logging.info(f"Found embedded subtitle codec: {codec}")
-
-        # Only extract if it's text-based
-        if codec not in ("subrip", "ass", "ssa", "webvtt", "mov_text"):
-            logging.warning(f"First subtitle is image-based ({codec}), skipping extraction for: {file_path}")
-            strip_image_based_subs(file_path)
+        for sub_index, codec in enumerate(probe.stdout.splitlines()):
+            if codec.strip() in ("subrip", "ass", "ssa", "webvtt", "mov_text"):
+                break
+        else:
+            logging.info(f"No supported text subtitle found in: {file_path}")
             return None
 
         # Run ffmpeg and capture errors for visibility
         process = subprocess.run([
-            "ffmpeg", "-y", "-i", file_path,
-            "-map", "0:s:0", srt_output
+            "ffmpeg", "-n", "-i", file_path,
+            "-map", f"0:s:{sub_index}", srt_output
         ], capture_output=True, text=True)
 
         if process.returncode != 0:

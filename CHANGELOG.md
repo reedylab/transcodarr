@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.3 (2027-01-02)
+
+Transcodarr now runs database migrations on first startup and adds the auto_rules column before seeding default encoding presets.
+
+Two new regression tests cover initialization and upgrade order. PostgreSQL 17 checks confirmed that custom presets and the active selection survive upgrades and restarts.
+
 ## v1.3.2 (2027-01-02)
 
 Transcodarr now keeps multiple audio and subtitle tracks during transcoding.
